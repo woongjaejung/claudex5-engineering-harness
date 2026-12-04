@@ -603,11 +603,11 @@ class TemplateTests(unittest.TestCase):
     def test_codex_roles_match_model_and_effort_matrix(self):
         expected = {
             "harness-sol-research.toml": ("gpt-5.6-sol", "high"),
-            "harness-sol-plan-review.toml": ("gpt-5.6-sol", "high"),
+            "harness-sol-plan-review.toml": ("gpt-5.6-sol", "max"),
             "harness-luna-implementation.toml": ("gpt-5.6-luna", "max"),
             "harness-sol-review.toml": ("gpt-5.6-sol", "high"),
             "harness-sol-adversarial-review.toml": ("gpt-5.6-sol", "high"),
-            "harness-spark-ui-iteration.toml": ("gpt-5.3-codex-spark", None),
+            "harness-spark-ui-iteration.toml": ("gpt-5.3-codex-spark", "medium"),
         }
         directory = self.repository / "codex" / "agents"
         actual = {
