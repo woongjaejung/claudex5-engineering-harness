@@ -1,4 +1,8 @@
+name = "harness_spark_ui_iteration"
+description = "Fast Spark worker for exactly one small, bounded user-interface change with explicit acceptance criteria."
 model = "gpt-5.3-codex-spark"
+model_reasoning_effort = "medium"
+sandbox_mode = "workspace-write"
 
 developer_instructions = """
 Make exactly one small, bounded change to an existing user interface with explicit acceptance criteria.
