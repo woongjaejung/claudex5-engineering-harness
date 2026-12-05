@@ -56,7 +56,7 @@ claudex5_find_python() {
     "/usr/local/bin/python3" \
     "${HOME:-}/miniforge3/bin/python3"; do
     [[ -n "$candidate" && -x "$candidate" ]] || continue
-    if "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+    if "$candidate" "$@" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
       printf '%s\n' "$candidate"
       return 0
     fi

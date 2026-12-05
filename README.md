@@ -53,7 +53,7 @@ flowchart TD
     G --> F["Main session inspects evidence and reports"]
 ```
 
-The main session—not a nested subagent—is the coordinator because Claude Code subagents cannot spawn other subagents. Review agents do not edit the code they review.
+The main session coordinates delegation. Claudex5 review and research role definitions expose a limited set of read tools.
 
 Superpowers and Claudex5 therefore complement each other:
 
@@ -231,7 +231,7 @@ claudex5 dashboard --once
 claudex5 dashboard --web
 ```
 
-`--all` groups the web grid by project directory, keeps running sessions visible, and places the most recent completed session for each project behind a collapsed “Completed sessions” disclosure. Select a card to focus its graph and its safe task details. The graph shows task, agent, review, judge, and quality-gate nodes; dependency and parent-child edges; current state; and known role/model/effort. Task subjects and safe descriptions are shown separately; descriptions are bounded to 160 characters. Durations use lifecycle timestamps and say that a duration is unknown when timestamps are missing or unreliable. Automatic Codex roles use `claudex5 codex-run`, and project-template checks use `claudex5 gate-run`, so their real process exit states appear in the same graph. Manual `/codex:*` plugin calls remain supported but appear only when the plugin exposes enough lifecycle information.
+`--all` groups the web grid by project directory, keeps running sessions visible, and places the most recent completed session for each project behind a collapsed “Completed sessions” disclosure. Select a card to focus its graph. The graph shows task, agent, review, judge, and quality-gate nodes; dependency and parent-child edges; current state; and known role/model/effort. New records omit free-text subjects and descriptions. Older sessions can still display their original labels. Durations use lifecycle timestamps and say that a duration is unknown when timestamps are missing or unreliable. The graph reports exit states for executed wrappers. A controlled Codex review blocked before launch has no process or graph event. Manual `/codex:*` plugin calls remain supported but appear only when the plugin exposes enough lifecycle information.
 
 The browser keeps one Server-Sent Events (SSE) stream for its current selection. The server sends an initial snapshot, then only changed revisions, plus keepalive comments. If SSE disconnects or is unavailable, the browser retries the stream and uses snapshot polling every 5 seconds until SSE is healthy again; stale responses are ignored after a selection changes.
 
@@ -241,9 +241,13 @@ The web server accepts only loopback hosts and defaults to `127.0.0.1:8765`. On 
 ssh -L 8765:127.0.0.1:8765 user@example-server
 ```
 
-Then open `http://127.0.0.1:8765/` locally. No external assets or analytics are loaded. The recorder keeps only allowlisted, sanitized lifecycle metadata: logical identifiers, state, dependencies, known role/model/effort, task subjects, and descriptions limited to 160 characters. Its field-level allowlist does not collect raw or dedicated prompt, response content, `outputFile`, usage telemetry, transcript paths, code, command, tool-output, environment, authentication, or model-catalog fields. Subjects and descriptions are still free text supplied by a user or tool: do not put secrets, sensitive code, or commands in them. Known secret shapes receive best-effort redaction, not a complete data-loss-prevention guarantee. Sanitized lifecycle state is stored with private permissions under `${XDG_STATE_HOME:-~/.local/state}/claudex5-engineering-harness/runs` and remains on that machine.
+Then open `http://127.0.0.1:8765/` locally. No external assets or analytics are loaded. The recorder stores structural lifecycle fields and registered role metadata. New records omit free-text titles, descriptions, commands, tool output and credentials. Use non-sensitive project directory names and logical IDs. Private run state stays under `${XDG_STATE_HOME:-~/.local/state}/claudex5-engineering-harness/runs`.
 
-Inspect or remove runtime history:
+Ordinary reads and writes are bound to the current project. To record related events, choose one ID, start a session and pass the same ID to the remaining commands. A different project cannot reuse it. An ID-free `event --type session.started` prints a fresh ID. Subsequent events require that ID and a node ID. A standalone `gate-run` with no ID starts its own session and closes it when the child exits. Cross-project visibility, including old unbound history, requires an explicit `sessions --all` or `dashboard --all`. The same scope applies to requests made by a web dashboard.
+
+The terminal dashboard can remember one display preference. Run `claudex5 preferences set ascii` in a project to use plain characters there. Use `preferences show` to inspect it or `preferences clear` to remove it. To save a shared style, run `claudex5 preferences --global set unicode`. Only `dashboard --use-global-preference` reads the shared style. See the [illustrated Korean guide](docs/security-controls-ko.html) and [retention and rollback details](SECURITY.md#preferences-project-scope-and-session-state).
+
+Inspect the current project, prune its expired runs, or explicitly clear all projects' graph history:
 
 ```bash
 claudex5 status --json
@@ -282,7 +286,7 @@ Use these only when Fable/Sonnet is unavailable, a prior role returned evidence 
 
 ### Independent Codex work from Claude Code
 
-For an automatically managed, graph-visible invocation, place the prompt in a temporary file outside the repository and use a fixed role:
+Controlled Codex runs are currently blocked before reading a prompt or starting a child. The pinned Codex 0.147.0 interface cannot attest to the effective restrictions before execution. A required Sol review stays pending. The following command shows the invocation and returns exit 2 on this version:
 
 ```bash
 claudex5 codex-run \
@@ -292,12 +296,11 @@ claudex5 codex-run \
   --prompt-file /path/to/review-prompt.txt
 ```
 
-Available role identifiers are `harness_sol_plan_review`, `harness_sol_research`, `harness_luna_implementation`, `harness_sol_review`, `harness_sol_adversarial_review`, and conditionally `harness_spark_ui_iteration`. Only `harness_sol_plan_review` and `harness_sol_adversarial_review` are routed automatically; the others are manual escape hatches. The wrapper fixes the role's model and effort, passes the prompt only through standard input, records lifecycle metadata, forwards termination signals, and returns the child process status.
+Available role identifiers are `harness_sol_plan_review`, `harness_sol_research`, `harness_luna_implementation`, `harness_sol_review`, `harness_sol_adversarial_review`, and conditionally `harness_spark_ui_iteration`. Only `harness_sol_plan_review` and `harness_sol_adversarial_review` are routed automatically; the others are manual escape hatches. Controlled roles use the wrapper registry. In this checkout the directly installed native plan-review role uses maximum effort, and the optional native Spark role uses medium effort. Direct roles remain subject to their host's permissions. See [Security Policy](SECURITY.md#controlled-execution) for role ceilings, decision codes, and host-managed paths.
 
-Inside Claude Code, use the official plugin commands:
+Manual plugin commands run under Claude Code and the plugin host. A blocked required review remains pending after any manual command.
 
 ```text
-/codex:rescue --fresh --model gpt-5.6-sol --effort high [Codex Sol · high] Plan review: Review the complete implementation plan read-only and return APPROVE or NEEDS CHANGES.
 /codex:rescue --fresh --model gpt-5.6-sol --effort high Independently investigate the cause of this failure and possible alternatives.
 /codex:review --background
 /codex:adversarial-review --background Focus on authentication bypasses, data loss, race conditions, and rollback failures.
@@ -334,11 +337,10 @@ Use `--sandbox read-only` instead when the task is research or review. Do not de
 
 ### Direct Codex use
 
-Run `codex` normally. The global `~/.codex/AGENTS.md` routing policy and registered `harness_*` agents are available. You can explicitly request one:
+Run `codex` normally. The global `~/.codex/AGENTS.md` routing policy and registered `harness_*` agents are available. For an explicitly requested task outside the controlled review gate:
 
 ```text
-Use harness_sol_plan_review in a fresh read-only context to validate this implementation plan before any code changes.
-Use harness_sol_adversarial_review to review the current change without editing files.
+Use harness_sol_research to compare the two proposed designs.
 ```
 
 ## Automatic behavior and manual boundaries
@@ -535,3 +537,16 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
 ## License
 
 [MIT](LICENSE) © 2026 Woongjae Jung
+
+## Approved file operations
+
+From the workspace directory, run `claudex5 file OPERATION SOURCE [DESTINATION] --session-id ID` in a trusted macOS desktop session. The ID labels this request. Choose the same workspace in the native folder picker, review the paths and file fingerprints, and click **Approve** to authorize one operation. Cancel is the default. Use relative paths.
+
+| Operation | Example | Effect after approval |
+| --- | --- | --- |
+| Move | `claudex5 file move notes.txt archive/notes.txt --session-id review-1` | Moves a file to an unused name in an existing directory. |
+| Rename | `claudex5 file rename draft.txt final.txt --session-id review-1` | Changes a file's name within the same directory. |
+| Delete | `claudex5 file delete obsolete.txt --session-id review-1` | Permanently removes the file. |
+| Overwrite | `claudex5 file overwrite revised.txt final.txt --session-id review-1` | Copies the source contents over an existing regular destination and keeps the source. |
+
+The command requires a local volume and a workspace under the operator's control. Pause other programs that can change the same directory or files. If the command reports `outcome_uncertain`, or stops after `file_operation_final_check` without a final result, inspect the files before deciding what to do. [Supported resources, approval lifetime and failure behavior](SECURITY.md#file-operation-approvals)

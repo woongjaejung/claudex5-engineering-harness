@@ -6,6 +6,7 @@ from pathlib import Path
 import signal
 import stat
 import subprocess
+import sys
 import io
 import tempfile
 import time
@@ -36,15 +37,34 @@ class LiveGraphCliTests(unittest.TestCase):
             "PATH": f"{self.bin_dir}:{os.environ.get('PATH', '')}",
         }
 
-    def run_cli(self, *arguments: str, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    def run_cli(
+        self, *arguments: str, input_text: str | None = None, cwd: Path = REPOSITORY,
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [str(COMMAND), *arguments],
-            cwd=REPOSITORY,
+            cwd=cwd,
             env=self.environment,
             input=input_text,
             text=True,
             capture_output=True,
             check=False,
+        )
+
+    def run_mock_native(self, *arguments: str, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+        # Exercise the existing native transport behind a synthetic policy decision.
+        # Production has no switch to replace the verifier.
+        program = (
+            "import sys\n"
+            "from unittest.mock import patch\n"
+            "from scripts import live_graph_cli as cli\n"
+            "with patch.object(cli, 'prepare_native_launch') as verifier:\n"
+            "    verifier.return_value.disposition = 'allow'\n"
+            "    verifier.return_value.cwd = cli.Path.cwd()\n"
+            "    sys.exit(cli.main(sys.argv[1:]))\n"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", program, "codex-run", *arguments], cwd=REPOSITORY,
+            env=self.environment, input=input_text, text=True, capture_output=True, check=False,
         )
 
     def start_session(self, session_id: str = "session-1") -> None:
@@ -87,13 +107,71 @@ class LiveGraphCliTests(unittest.TestCase):
 
         dashboard = self.run_cli("dashboard", "--session-id", "session-1", "--once")
         self.assertEqual(dashboard.returncode, 0, dashboard.stderr)
-        self.assertIn("Implement one", dashboard.stdout)
+        self.assertIn("task:one", dashboard.stdout)
+        self.assertNotIn("Implement one", dashboard.stdout)
 
         cleaned = self.run_cli("clean", "--all")
         self.assertEqual(cleaned.returncode, 0, cleaned.stderr)
         self.assertIn("1 run", cleaned.stdout)
         empty = self.run_cli("dashboard", "--once")
         self.assertEqual(empty.stdout, "No Claudex5 run is available.\n")
+
+    def test_runtime_scope_isolated_between_project_directories(self) -> None:
+        alpha = self.base / "alpha"
+        beta = self.base / "beta"
+        alpha.mkdir()
+        beta.mkdir()
+        for session, project in (("only-alpha", alpha), ("only-beta", beta)):
+            started = self.run_cli("event", "--type", "session.started", "--session-id", session, cwd=project)
+            self.assertEqual(started.returncode, 0, started.stderr)
+
+        for arguments in (("sessions",), ("dashboard", "--once"), ("status", "--json")):
+            output = self.run_cli(*arguments, cwd=alpha)
+            self.assertEqual(output.returncode, 0, output.stderr)
+            self.assertIn("only-alpha", output.stdout)
+            self.assertNotIn("only-beta", output.stdout)
+        for arguments in (("sessions", "--all"), ("dashboard", "--all", "--once")):
+            output = self.run_cli(*arguments, cwd=alpha)
+            self.assertEqual(output.returncode, 0, output.stderr)
+            self.assertIn("only-beta", output.stdout)
+
+        self.assertEqual(self.run_cli("status", "--session-id", "only-beta", "--json", cwd=alpha).stdout, "null\n")
+        wrong_dashboard = self.run_cli("dashboard", "--session-id", "only-beta", "--once", cwd=alpha)
+        self.assertEqual(wrong_dashboard.returncode, 2)
+        wrong_write = self.run_cli("event", "--type", "checkpoint", "--session-id", "only-beta", "--node-id", "session:only-beta", cwd=alpha)
+        self.assertEqual(wrong_write.returncode, 2)
+        marker = self.base / "unexpected-child"
+        wrong_gate = self.run_cli(
+            "gate-run", "--session-id", "only-beta", "--name", "test",
+            "--", "/usr/bin/touch", str(marker), cwd=alpha,
+        )
+        self.assertEqual(wrong_gate.returncode, 2)
+        self.assertFalse(marker.exists())
+        spoofed = self.run_cli("event", "--type", "session.started", "--session-id", "spoofed", "--cwd", str(beta), cwd=alpha)
+        self.assertEqual(spoofed.returncode, 2)
+        self.assertNotIn("spoofed", self.run_cli("sessions", "--all", cwd=alpha).stdout)
+
+    def test_no_id_gate_creates_a_new_completed_run_and_keeps_freeform_name_private(self) -> None:
+        self.start_session()
+        result = self.run_cli("gate-run", "--name", "sensitive-unrecognized-name", "--", "/usr/bin/false")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        from scripts.live_graph.store import StateStore
+
+        root = self.state_home / "claudex5-engineering-harness" / "runs"
+        sessions = StateStore(root, cwd=REPOSITORY).snapshots()
+        self.assertEqual(len(sessions), 2)
+        self.assertEqual(sessions[0]["session_id"], "session-1")
+        self.assertEqual(sessions[0]["sequence"], 1)
+        self.assertEqual(sessions[1]["status"], "failed")
+        self.assertNotIn(b"sensitive-unrecognized-name", b"".join(path.read_bytes() for path in root.rglob("*.json*")))
+
+    def test_only_session_start_can_generate_an_event_id(self) -> None:
+        self.start_session()
+        missing_id = self.run_cli("event", "--type", "checkpoint", "--node-id", "session:session-1")
+        self.assertEqual(missing_id.returncode, 2)
+        created = self.run_cli("event", "--type", "session.started")
+        self.assertEqual(created.returncode, 0, created.stderr)
+        self.assertRegex(created.stdout, r"^manual-[a-f0-9]{32}\n$")
 
     def test_codex_run_uses_fixed_role_and_prompt_stdin(self) -> None:
         self.start_session()
@@ -104,18 +182,13 @@ class LiveGraphCliTests(unittest.TestCase):
         fake.write_text(
             "#!/usr/bin/env python3\n"
             "import json, os, pathlib, sys\n"
-            "pathlib.Path(os.environ['FAKE_CODEX_ARGS']).write_text(json.dumps(sys.argv[1:]))\n"
-            "pathlib.Path(os.environ['FAKE_CODEX_STDIN']).write_text(sys.stdin.read())\n"
-            "raise SystemExit(int(os.environ.get('FAKE_CODEX_EXIT', '0')))\n",
+            f"pathlib.Path({str(arguments_file)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+            f"pathlib.Path({str(self.base / 'codex-stdin.txt')!r}).write_text(sys.stdin.read())\n"
+            "raise SystemExit(7)\n",
             encoding="utf-8",
         )
         fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
-        self.environment["FAKE_CODEX_ARGS"] = str(arguments_file)
-        self.environment["FAKE_CODEX_STDIN"] = str(self.base / "codex-stdin.txt")
-        self.environment["FAKE_CODEX_EXIT"] = "7"
-
-        result = self.run_cli(
-            "codex-run",
+        result = self.run_mock_native(
             "--session-id",
             "session-1",
             "--role",
@@ -151,7 +224,7 @@ class LiveGraphCliTests(unittest.TestCase):
             "Review this plan without storing it",
         )
         snapshot = json.loads(self.run_cli("status", "--session-id", "session-1", "--json").stdout)
-        review = next(node for node in snapshot["nodes"].values() if node.get("label") == "Plan review")
+        review = next(node for node in snapshot["nodes"].values() if node.get("role") == "harness_sol_plan_review")
         self.assertEqual(review["state"], "failed")
         self.assertEqual(review["model"], "gpt-5.6-sol")
         self.assertIn(
@@ -171,8 +244,7 @@ class LiveGraphCliTests(unittest.TestCase):
         fake.write_text("#!/usr/bin/env sh\ncat >/dev/null\n", encoding="utf-8")
         fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
 
-        accepted = self.run_cli(
-            "codex-run",
+        accepted = self.run_mock_native(
             "--session-id",
             "session-1",
             "--role",
@@ -191,7 +263,52 @@ class LiveGraphCliTests(unittest.TestCase):
             input_text="prompt",
         )
         self.assertEqual(rejected.returncode, 2)
-        self.assertIn("invalid choice", rejected.stderr)
+        self.assertNotIn("arbitrary_model", rejected.stderr)
+
+    def test_unverified_native_never_reads_prompt_or_starts_worker(self) -> None:
+        marker = self.base / "started"
+        fake = self.bin_dir / "codex"
+        fake.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+        fake.chmod(0o700)
+        result = self.run_cli(
+            "codex-run", "--role", "harness_sol_plan_review", "--label", "sample-private-label",
+            "--prompt-file", str(self.base / "sample-private-prompt"),
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("native_policy_unverified", result.stderr)
+        self.assertNotIn("sample-private", result.stderr)
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.state_home.exists())
+
+    def test_review_rejects_write_before_prompt_or_child(self) -> None:
+        marker = self.base / "started"
+        fake = self.bin_dir / "codex"
+        fake.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+        fake.chmod(0o700)
+        for mode in ("workspace-write", "danger-full-access"):
+            with self.subTest(mode=mode):
+                result = self.run_cli(
+                    "codex-run", "--role", "harness_sol_review", "--sandbox", mode,
+                    "--label", "sample-private-label", "--prompt-file",
+                    str(self.base / "sample-private-prompt"),
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("sample-private", result.stderr)
+                self.assertFalse(marker.exists())
+                self.assertFalse(self.state_home.exists())
+
+    def test_gate_child_receives_no_caller_secret_or_original_home(self) -> None:
+        self.environment["SYNTHETIC_SERVICE_CREDENTIAL"] = "sample-private-value"
+        self.start_session()
+        result = self.run_cli(
+            "gate-run", "--session-id", "session-1", "--name", "environment",
+            "--", "/bin/sh", "-c",
+            'test -z "${SYNTHETIC_SERVICE_CREDENTIAL+x}" && test "$HOME" != "$1" && test -d "$HOME"',
+            "sh", str(self.home),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        records = b"".join(p.read_bytes() for p in self.state_home.rglob("*") if p.is_file())
+        self.assertNotIn(b"sample-private-value", records)
 
     def test_gate_run_does_not_use_a_shell_and_preserves_exit_status(self) -> None:
         self.start_session()
@@ -224,8 +341,8 @@ class LiveGraphCliTests(unittest.TestCase):
         child.write_text(
             "#!/usr/bin/env python3\n"
             "import os, pathlib, signal, time\n"
-            "ready = pathlib.Path(os.environ['CHILD_READY'])\n"
-            "marker = pathlib.Path(os.environ['CHILD_SIGNAL'])\n"
+            f"ready = pathlib.Path({str(ready)!r})\n"
+            f"marker = pathlib.Path({str(marker)!r})\n"
             "def stop(signum, frame):\n"
             "    marker.write_text(str(signum))\n"
             "    raise SystemExit(0)\n"
@@ -235,14 +352,13 @@ class LiveGraphCliTests(unittest.TestCase):
             encoding="utf-8",
         )
         child.chmod(child.stat().st_mode | stat.S_IXUSR)
-        environment = {**self.environment, "CHILD_READY": str(ready), "CHILD_SIGNAL": str(marker)}
         process = subprocess.Popen(
             [
                 str(COMMAND), "gate-run", "--session-id", "session-1",
                 "--name", "long test", "--", "waiting-child",
             ],
             cwd=REPOSITORY,
-            env=environment,
+            env=self.environment,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -255,10 +371,10 @@ class LiveGraphCliTests(unittest.TestCase):
         _stdout, stderr = process.communicate(timeout=5)
 
         self.assertEqual(process.returncode, 128 + signal.SIGTERM, stderr)
-        self.assertEqual(marker.read_text(encoding="utf-8"), str(signal.SIGTERM))
+        self.assertEqual(marker.read_text(encoding="utf-8"), str(int(signal.SIGTERM)))
         snapshot = json.loads(self.run_cli("status", "--session-id", "session-1", "--json").stdout)
         child_node = next(
-            node for node in snapshot["nodes"].values() if node.get("label") == "long test"
+            node for node in snapshot["nodes"].values() if node.get("kind") == "quality_gate"
         )
         self.assertEqual(child_node["state"], "interrupted")
 
@@ -314,7 +430,8 @@ class LiveGraphCliTests(unittest.TestCase):
         self.assertEqual(serve.call_args.args[1], live_graph_cli.SessionSelection.all())
 
     def test_web_session_selection_is_passed_as_an_immutable_selection(self) -> None:
-        with unittest.mock.patch("scripts.live_graph.web.serve_dashboard", return_value=0) as serve:
+        with unittest.mock.patch.object(live_graph_cli.StateStore, "load", return_value={}), \
+             unittest.mock.patch("scripts.live_graph.web.serve_dashboard", return_value=0) as serve:
             result = live_graph_cli.main([
                 "dashboard", "--web", "--session-id", "fixed-session", "--no-open",
             ])
@@ -356,7 +473,7 @@ class LiveGraphCliTests(unittest.TestCase):
                 if entered.startswith("bad"):
                     self.assertIn("Invalid selection", output.getvalue())
 
-    def test_resolver_uses_path_candidates_and_non_tty_is_unambiguous_only(self) -> None:
+    def test_resolver_uses_scoped_store_and_non_tty_is_unambiguous_only(self) -> None:
         class Store:
             def __init__(self, snapshots): self._snapshots = snapshots
             def snapshots(self): return list(self._snapshots)
@@ -364,16 +481,16 @@ class LiveGraphCliTests(unittest.TestCase):
         running = {"session_id": "session-1", "cwd": current, "status": "running", "updated_at": "2026-08-14T12:00:00Z"}
         other = {"session_id": "session-2", "cwd": "/other", "status": "running", "updated_at": "2026-08-14T12:00:00Z"}
         arguments = live_graph_cli._parser().parse_args(["dashboard", "--once"])
-        selected = live_graph_cli._resolve_dashboard_selection(Store([running, other]), arguments, cwd=REPOSITORY, isatty=False)
+        selected = live_graph_cli._resolve_dashboard_selection(Store([running]), arguments, isatty=False)
         self.assertEqual(selected.session_id, "session-1")
         retained = dict(running, status="passed")
-        self.assertEqual(live_graph_cli._resolve_dashboard_selection(Store([retained]), arguments, cwd=REPOSITORY, isatty=False).session_id, "session-1")
+        self.assertEqual(live_graph_cli._resolve_dashboard_selection(Store([retained]), arguments, isatty=False).session_id, "session-1")
         with self.assertRaisesRegex(ValueError, "--session-id.*--all"):
-            live_graph_cli._resolve_dashboard_selection(Store([running, dict(running, session_id="session-3")]), arguments, cwd=REPOSITORY, isatty=False)
+            live_graph_cli._resolve_dashboard_selection(Store([running, dict(running, session_id="session-3")]), arguments, isatty=False)
         output = io.StringIO()
         interactive_arguments = live_graph_cli._parser().parse_args(["dashboard"])
         self.assertEqual(
-            live_graph_cli._resolve_dashboard_selection(Store([other]), interactive_arguments, cwd=REPOSITORY, isatty=True, input_stream=io.StringIO("1\n"), output_stream=output).session_id,
+            live_graph_cli._resolve_dashboard_selection(Store([other]), interactive_arguments, isatty=True, input_stream=io.StringIO("1\n"), output_stream=output).session_id,
             "session-2",
         )
 
@@ -388,7 +505,7 @@ class LiveGraphCliTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "--session-id.*--all"):
             live_graph_cli._resolve_dashboard_selection(
-                Store(), arguments, cwd=REPOSITORY, isatty=True,
+                Store(), arguments, isatty=True,
                 input_stream=io.StringIO("1\n"), output_stream=io.StringIO(),
             )
 

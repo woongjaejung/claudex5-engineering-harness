@@ -80,7 +80,7 @@ claudex5 dashboard --once
 claudex5 dashboard --web
 ```
 
-`--all`은 웹 화면을 프로젝트 경로별로 묶습니다. 실행 중인 세션은 계속 보이고, 각 프로젝트의 가장 최근 완료 세션 하나는 기본으로 접힌 “Completed sessions” 영역에 표시됩니다. 카드를 선택하면 해당 세션의 그래프와 안전한 태스크 상세를 볼 수 있습니다. 그래프에는 태스크·에이전트·리뷰·판정·품질 검증 노드, 의존성과 부모-자식 엣지, 현재 상태, 알려진 역할·모델·추론 수준이 표시됩니다. 태스크 제목(subject)과 안전한 설명(description)은 구분해 표시하며 설명은 최대 160자로 제한됩니다. 경과 시간은 생명주기 시각을 사용하고, 시각이 없거나 신뢰할 수 없으면 시간을 알 수 없다고 표시합니다. 자동 Codex 역할은 `claudex5 codex-run`, 프로젝트 품질 검증은 `claudex5 gate-run`을 사용하므로 실제 프로세스 성공·실패·중단 상태도 같은 그래프에 나타납니다. 수동 `/codex:*` 명령은 계속 쓸 수 있지만, 플러그인이 생명주기 정보를 제공할 때만 그래프에 나타나는 최선 노력 방식입니다.
+`--all`은 웹 화면을 프로젝트 경로별로 묶습니다. 실행 중인 세션은 계속 보이고, 각 프로젝트의 가장 최근 완료 세션 하나는 기본으로 접힌 “Completed sessions” 영역에 표시됩니다. 카드를 선택하면 해당 세션의 그래프와 안전한 태스크 상세를 볼 수 있습니다. 그래프에는 태스크·에이전트·리뷰·판정·품질 검증 노드, 의존성과 부모-자식 엣지, 현재 상태, 알려진 역할·모델·추론 수준이 표시됩니다. 새 기록은 자유롭게 작성한 작업 제목과 설명을 저장하지 않습니다. 이전 버전으로 만든 기록에는 당시 제목이 남아 있을 수 있습니다. 경과 시간은 생명주기 시각을 사용하고, 시각이 없거나 신뢰할 수 없으면 시간을 알 수 없다고 표시합니다. 프로젝트 품질 검증은 `claudex5 gate-run`을 통해 실행 결과를 그래프에 남깁니다. 실행 전에 차단된 Codex 검토는 시작 이벤트가 없습니다. 수동 `/codex:*` 명령은 계속 쓸 수 있지만, 플러그인이 생명주기 정보를 제공할 때만 그래프에 나타나는 최선 노력 방식입니다.
 
 브라우저는 현재 선택 범위마다 SSE(Server-Sent Events, 서버가 브라우저에 상태를 계속 보내는 연결) 스트림 하나만 유지합니다. 서버는 처음 상태 하나를 보낸 뒤 바뀐 버전만 보내고, 연결 유지용 keepalive 메시지도 보냅니다. SSE가 끊기거나 사용할 수 없으면 브라우저가 스트림 재연결을 시도하면서 5초마다 스냅샷 폴링으로 갱신합니다. 선택을 바꾼 뒤 늦게 도착한 이전 응답은 화면에 적용하지 않습니다.
 
@@ -90,7 +90,13 @@ claudex5 dashboard --web
 ssh -L 8765:127.0.0.1:8765 user@example-server
 ```
 
-그다음 로컬 브라우저에서 `http://127.0.0.1:8765/`을 엽니다. 외부 자산과 분석 스크립트는 없습니다. 기록기는 논리 식별자, 상태, 의존성, 알려진 역할·모델·추론 수준, 태스크 제목, 최대 160자의 설명처럼 허용 목록에 있는 정제된 생명주기 정보만 저장합니다. 필드 단위 허용 목록은 원본 또는 전용 `prompt`, 응답 내용, `outputFile`, 사용량 원격 측정(usage telemetry), transcript 경로, 코드, 명령, 도구 출력, 환경, 인증, 모델 목록 필드를 수집하지 않습니다. 다만 제목과 설명은 사용자나 도구가 준 자유 텍스트이므로 비밀, 민감한 코드 또는 명령을 넣지 않아야 합니다. 알려진 비밀 형식은 최선 노력으로 가리지만, 완전한 데이터 유출 방지(Data Loss Prevention, 민감 데이터가 저장·전송되는 것을 모두 차단하는 기능)를 보장하지는 않습니다. 정제된 상태만 `${XDG_STATE_HOME:-~/.local/state}/claudex5-engineering-harness/runs` 아래에 디렉터리 `0700`, 파일 `0600` 권한으로 해당 머신에 저장됩니다.
+그다음 로컬 브라우저에서 `http://127.0.0.1:8765/`을 엽니다. 외부 자산과 분석 스크립트는 없습니다. 기록기는 프로젝트 경로, 세션 식별자, 상태와 시각, 작업 간 관계, 등록된 역할 정보만 남깁니다. 경로와 식별자에는 민감한 내용을 넣지 마세요. 실행 기록은 현재 계정만 읽을 수 있도록 `${XDG_STATE_HOME:-~/.local/state}/claudex5-engineering-harness/runs` 아래에 저장합니다.
+
+평소에는 현재 작업 폴더에서 시작한 세션만 보입니다. 여러 명령을 같은 세션에 기록하려면 세션을 시작하고 같은 식별자를 명시하세요. 다른 프로젝트와 이전 버전 기록까지 보려면 `sessions --all`이나 `dashboard --all`을 직접 선택해야 합니다.
+
+터미널 그래프의 선을 기본 문자로 그리려면 현재 폴더에서 `claudex5 preferences set ascii`를 실행하세요. `preferences show`로 확인하고 `preferences clear`로 지울 수 있습니다. 프로젝트 간에 공유할 표시 방식은 `preferences --global set unicode`로 따로 저장하며 `dashboard --use-global-preference`로 열 때만 사용합니다. [그림으로 보는 전체 흐름](security-controls-ko.html)
+
+아래 명령은 각각 현재 프로젝트의 상태 조회, 7일 넘게 지난 현재 프로젝트의 종료 기록 정리, 모든 프로젝트의 그래프 기록 삭제에 사용합니다.
 
 ```bash
 claudex5 status --json
@@ -191,9 +197,9 @@ harness-researcher로 이 저장소의 인증 흐름만 읽기 전용 조사해�
 harness-architecture-reviewer로 현재 변경의 모듈 경계와 롤백 위험을 검토해줘.
 ```
 
-Claude Code 안에서 Codex를 새 맥락으로 호출:
+Claude Code에서 독립적인 Codex 검토를 요청할 때는 고정 역할을 지정합니다.
 
-자동 하네스 작업을 그래프에 확실히 표시하려면 저장소 밖의 임시 프롬프트 파일과 고정 역할을 사용합니다.
+현재 버전에서는 아래 명령이 프롬프트를 읽기 전에 종료 코드 2로 중단됩니다. Codex 0.147.0에서 실제 적용 권한을 실행 전에 확인할 수 없어 자동 Sol 검토는 대기 상태로 남습니다. 수동 플러그인은 별도의 호스트 관리 경로입니다. [보안 정책](../SECURITY.md#controlled-execution)
 
 ```bash
 claudex5 codex-run \
@@ -203,7 +209,7 @@ claudex5 codex-run \
   --prompt-file /path/to/review-prompt.txt
 ```
 
-사용 가능한 역할은 `harness_sol_plan_review`, `harness_sol_research`, `harness_luna_implementation`, `harness_sol_review`, `harness_sol_adversarial_review`, 그리고 조건부 `harness_spark_ui_iteration`입니다. 이 중 자동 라우팅이 사용하는 것은 `harness_sol_plan_review`와 `harness_sol_adversarial_review` 둘뿐이며, 나머지는 사용자가 이름을 직접 지정할 때만 쓰는 수동 escape hatch입니다. 래퍼는 모델과 추론 수준을 고정하고 프롬프트를 저장하지 않으며 종료 신호와 실제 종료 상태를 그대로 전달합니다.
+사용 가능한 역할은 `harness_sol_plan_review`, `harness_sol_research`, `harness_luna_implementation`, `harness_sol_review`, `harness_sol_adversarial_review`, 그리고 조건부 `harness_spark_ui_iteration`입니다. 이 중 자동 라우팅이 사용하는 것은 `harness_sol_plan_review`와 `harness_sol_adversarial_review` 둘뿐이며, 나머지는 사용자가 이름을 직접 지정할 때만 쓰는 수동 escape hatch입니다. 모델과 추론 수준은 기존 등록값을 유지합니다. 아래 수동 플러그인 호출은 필수 검토가 차단됐을 때 이를 통과시키는 용도로 사용할 수 없습니다.
 
 ```text
 /codex:rescue --fresh --model gpt-5.6-sol --effort high [Codex Sol · high] Plan review: 전체 구현 계획을 읽기 전용으로 검토하고 APPROVE 또는 NEEDS CHANGES로 답해줘.

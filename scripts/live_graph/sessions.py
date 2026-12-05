@@ -12,7 +12,7 @@ from .model import SCHEMA_VERSION, validate_identifier
 
 
 class SnapshotStore(Protocol):
-    def snapshots(self) -> list[dict[str, object]]: ...
+    def snapshots(self, *, all_projects: bool = False) -> list[dict[str, object]]: ...
 
 
 @dataclass(frozen=True)
@@ -135,9 +135,11 @@ def build_bundle(
     store: SnapshotStore,
     selection: SessionSelection,
     completed_limit: int | None = None,
+    *,
+    all_projects: bool = False,
 ) -> dict[str, object]:
-    """Build a selection-scoped graph projection with a machine-wide catalog."""
-    snapshots = store.snapshots()
+    """Build the selected graph and catalog within the operator's project scope."""
+    snapshots = store.snapshots(all_projects=True) if all_projects else store.snapshots()
     if selection.mode == "session":
         selected = [
             snapshot

@@ -25,6 +25,8 @@ case "${1:-}" in
 esac
 EOF
 chmod +x "$test_fake_bin/claude" "$test_fake_bin/codex"
+export PATH="$test_fake_bin:$PATH"
+unset CODEX_HOME XDG_STATE_HOME
 
 printf '%s\n' "existing Claude instructions" > "$test_home/.claude/CLAUDE.md"
 printf '%s\n' "existing Codex instructions" > "$test_home/.codex/AGENTS.md"
@@ -354,7 +356,7 @@ case "${1:-}" in
     printf '%s\n' '{"id":0,"result":{}}'
     IFS= read -r initialized
     IFS= read -r request
-    if [[ "${FAKE_SPARK_AVAILABLE:-0}" == "1" ]]; then
+    if [[ -f "$HOME/.codex/test-spark-available" ]]; then
       printf '%s\n' '{"id":1,"result":{"data":[{"id":"gpt-5.3-codex-spark","model":"gpt-5.3-codex-spark"}],"nextCursor":null}}'
     else
       printf '%s\n' '{"id":1,"result":{"data":[{"id":"gpt-5.6-sol","model":"gpt-5.6-sol"}],"nextCursor":null}}'
@@ -422,12 +424,14 @@ assert "TaskCreated" not in hooks and "TaskCompleted" not in hooks
 PY
 done
 
-PATH="$fake_bin:$PATH" FAKE_SPARK_AVAILABLE=1 CLAUDEX5_PYTHON="$python_bin" \
+touch "$spark_home/.codex/test-spark-available"
+PATH="$fake_bin:$PATH" CLAUDEX5_PYTHON="$python_bin" \
   CLAUDEX5_SKIP_PLUGIN=1 "$repo_root/install.sh" --home "$spark_home"
 [[ -L "$spark_home/.codex/agents/harness-spark-ui-iteration.toml" ]]
 grep -q '\[agents.harness_spark_ui_iteration\]' "$spark_home/.codex/config.toml"
 
-if PATH="$fake_bin:$PATH" FAKE_SPARK_AVAILABLE=0 CLAUDEX5_PYTHON="$python_bin" \
+rm "$spark_home/.codex/test-spark-available"
+if PATH="$fake_bin:$PATH" CLAUDEX5_PYTHON="$python_bin" \
   CLAUDEX5_SKIP_PLUGIN=1 CLAUDEX5_VERIFY_FAIL=1 \
   "$repo_root/install.sh" --home "$spark_home" >/dev/null 2>&1; then
   printf '%s\n' "injected verification failure must reject Spark disable reconciliation" >&2
@@ -436,18 +440,18 @@ fi
 [[ -L "$spark_home/.codex/agents/harness-spark-ui-iteration.toml" ]]
 grep -q '\[agents.harness_spark_ui_iteration\]' "$spark_home/.codex/config.toml"
 
-PATH="$fake_bin:$PATH" FAKE_SPARK_AVAILABLE=0 CLAUDEX5_PYTHON="$python_bin" \
+PATH="$fake_bin:$PATH" CLAUDEX5_PYTHON="$python_bin" \
   CLAUDEX5_SKIP_PLUGIN=1 "$repo_root/install.sh" --home "$spark_home"
 [[ ! -e "$spark_home/.codex/agents/harness-spark-ui-iteration.toml" ]]
 ! grep -q '\[agents.harness_spark_ui_iteration\]' "$spark_home/.codex/config.toml"
 
 conflict_output="$test_root/fable-conflict.log"
-PATH="$fake_bin:$PATH" FAKE_SPARK_AVAILABLE=0 FAKE_FABLE_ADVISOR_ENABLED=1 \
+PATH="$fake_bin:$PATH" FAKE_FABLE_ADVISOR_ENABLED=1 \
   CLAUDEX5_PYTHON="$python_bin" "$repo_root/verify.sh" --home "$spark_home" \
   >"$conflict_output" 2>&1
 grep -q 'WARNING: fable-advisor is enabled' "$conflict_output"
 grep -q 'claude plugin disable fable-advisor@fable-advisor' "$conflict_output"
-if PATH="$fake_bin:$PATH" FAKE_SPARK_AVAILABLE=0 FAKE_FABLE_ADVISOR_ENABLED=1 \
+if PATH="$fake_bin:$PATH" FAKE_FABLE_ADVISOR_ENABLED=1 \
   CLAUDEX5_PYTHON="$python_bin" "$repo_root/verify.sh" --home "$spark_home" --strict \
   >"$conflict_output" 2>&1; then
   printf '%s\n' "strict verification must reject enabled fable-advisor" >&2

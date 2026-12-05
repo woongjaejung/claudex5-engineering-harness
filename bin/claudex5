@@ -13,5 +13,9 @@ done
 repo_root="$(CDPATH= cd -- "$(dirname -- "$script_path")/.." && pwd -P)"
 # shellcheck source=../scripts/common.sh
 source "$repo_root/scripts/common.sh"
+if [[ "${1:-}" == file ]]; then
+  python_bin="$(claudex5_find_python -I -S)" || claudex5_die "Python 3.11 or newer is required"
+  exec "$python_bin" -I -S -B "$repo_root/scripts/live_graph_cli.py" "$@"
+fi
 python_bin="$(claudex5_find_python)" || claudex5_die "Python 3.11 or newer is required"
 exec "$python_bin" "$repo_root/scripts/live_graph_cli.py" "$@"

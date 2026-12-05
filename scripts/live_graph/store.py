@@ -6,6 +6,7 @@ import copy
 import errno
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -18,23 +19,22 @@ from .model import (
     EDGE_KINDS,
     NODE_KINDS,
     NODE_STATES,
+    ROLE_METADATA,
     SCHEMA_VERSION,
     new_snapshot,
     reduce_event,
-    sanitize_label,
     validate_identifier,
+    validate_record_identifier,
 )
 
 
 _TEXT_FIELDS = frozenset({"label", "title", "session_title", "description"})
-_NODE_METADATA_FIELDS = frozenset(
-    {"label", "title", "description", "superseded_by", "role", "model", "effort"}
-)
+_NODE_METADATA_FIELDS = frozenset({"superseded_by", "role"})
 _NODE_STRUCTURE_FIELDS = frozenset(
     {"kind", "state", "parent_id", "parent_edge_kind", "dependencies"}
 )
 _PAYLOAD_FIELDS: dict[str, frozenset[str]] = {
-    "session.started": frozenset({"cwd", "title", "session_title"}),
+    "session.started": frozenset(),
     "session.ended": frozenset({"state"}),
     "node.created": _NODE_METADATA_FIELDS | _NODE_STRUCTURE_FIELDS,
     "task.created": _NODE_METADATA_FIELDS | _NODE_STRUCTURE_FIELDS | frozenset({"supersedes"}),
@@ -43,7 +43,7 @@ _PAYLOAD_FIELDS: dict[str, frozenset[str]] = {
     "task.updated": _NODE_METADATA_FIELDS | _NODE_STRUCTURE_FIELDS | frozenset({"supersedes"}),
     "node.updated": _NODE_METADATA_FIELDS,
     "edge.created": frozenset({"target", "kind"}),
-    "checkpoint": frozenset({"label"}),
+    "checkpoint": frozenset(),
 }
 _SNAPSHOT_FIELDS = frozenset(
     {
@@ -60,6 +60,11 @@ _NODE_FIELDS = frozenset(
 )
 _EDGE_FIELDS = frozenset({"id", "source", "target", "kind"})
 _CHECKPOINT_FIELDS = frozenset({"sequence", "timestamp", "label"})
+_GATE_LABELS = frozenset({
+    "Deterministic quality gates", "lint", "typecheck", "test", "build", "pytest",
+    "unittest", "go-test", "cargo-test",
+})
+ProjectBinding = tuple[str, int, int]
 
 
 def _is_int(value: object, *, minimum: int = 0) -> bool:
@@ -139,10 +144,17 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _canonical_cwd(value: object) -> str:
+def canonical_cwd(value: object) -> str:
     if not isinstance(value, (str, os.PathLike)) or not str(value):
         return ""
     return str(Path(value).expanduser().resolve(strict=False))
+
+
+def _project_binding(cwd: str) -> ProjectBinding:
+    directory = Path(cwd).stat()
+    if not stat.S_ISDIR(directory.st_mode):
+        raise ValueError("project path must be a directory")
+    return cwd, directory.st_dev, directory.st_ino
 
 
 def _safe_payload(event_type: str, payload: dict[str, object]) -> dict[str, object]:
@@ -156,34 +168,50 @@ def _safe_payload(event_type: str, payload: dict[str, object]) -> dict[str, obje
 
     allowed = _PAYLOAD_FIELDS.get(event_type, frozenset())
     safe_payload = {key: payload[key] for key in allowed if key in payload}
-    for key in ("kind", "state", "parent_id", "parent_edge_kind", "target", "superseded_by", "supersedes"):
-        if key in safe_payload and not isinstance(safe_payload[key], str):
-            raise ValueError("invalid event structural field")
+    kinds = EDGE_KINDS if event_type == "edge.created" else NODE_KINDS
+    for key, choices in (("kind", kinds), ("state", NODE_STATES), ("parent_edge_kind", EDGE_KINDS)):
+        if key in safe_payload:
+            value = safe_payload[key]
+            if not isinstance(value, str) or value not in choices:
+                raise ValueError("invalid event structural field")
     if "dependencies" in safe_payload:
         dependencies = safe_payload["dependencies"]
         if not isinstance(dependencies, list) or not all(isinstance(item, str) for item in dependencies):
             raise ValueError("invalid event structural field")
 
-    for key in ("label", "title", "session_title", "role", "model", "effort"):
+    for key in ("parent_id", "target", "superseded_by", "supersedes"):
         if key in safe_payload:
-            safe_payload[key] = sanitize_label(safe_payload[key])
-    if "description" in safe_payload:
-        safe_payload["description"] = sanitize_label(safe_payload["description"], limit=160)
-    if event_type == "session.started":
-        safe_payload["cwd"] = _canonical_cwd(safe_payload.get("cwd"))
+            validate_record_identifier(safe_payload[key], name="event reference")
+    if isinstance(dependencies := safe_payload.get("dependencies"), list):
+        for dependency in dependencies:
+            validate_record_identifier(dependency, name="event dependency")
+    role = safe_payload.pop("role", None)
+    if isinstance(role, str) and role in ROLE_METADATA:
+        safe_payload.update({"role": role, "label": role, **ROLE_METADATA[role]})
+    label = payload.get("label")
+    if safe_payload.get("kind") == "quality_gate" and isinstance(label, str) and label in _GATE_LABELS:
+        safe_payload["label"] = label
     return safe_payload
 
 
 class StateStore:
     """Store lifecycle events with private permissions and bounded locking."""
 
-    def __init__(self, root: Path | None = None, lock_timeout: float = 0.2):
+    def __init__(
+        self, root: Path | None = None, lock_timeout: float = 0.2, *, cwd: Path | str | None = None,
+    ):
         if lock_timeout < 0:
             raise ValueError("lock timeout must not be negative")
         if root is None:
-            state_home = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+            state_home = Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local/state"))
+            if not state_home.is_absolute():
+                raise ValueError("invalid state directory")
             root = state_home / "claudex5-engineering-harness" / "runs"
         self.root = Path(root).expanduser().absolute()
+        self.cwd = canonical_cwd(cwd if cwd is not None else Path.cwd())
+        if not self.cwd:
+            raise ValueError("project directory is required")
+        self._project = _project_binding(self.cwd)
         self._managed_path_boundary = (
             self.root.parents[1] if len(self.root.parents) > 1 else self.root.parent
         )
@@ -225,7 +253,10 @@ class StateStore:
 
     def _run_dir(self, session_id: object, *, create: bool) -> Path:
         safe_session = validate_identifier(session_id, name="session identifier")
-        self._ensure_root()
+        if create:
+            self._ensure_root()
+        else:
+            self._reject_symlink_components(self.root)
         run_dir = self.root / safe_session
         self._reject_symlink(run_dir)
         if create:
@@ -251,6 +282,8 @@ class StateStore:
         while True:
             try:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if not os.path.samestat(os.fstat(stream.fileno()), lock_path.stat()):
+                    raise FileNotFoundError("live graph run was removed")
                 return stream
             except OSError as error:
                 if error.errno not in (errno.EACCES, errno.EAGAIN):
@@ -262,13 +295,18 @@ class StateStore:
                 time.sleep(min(0.01, max(0, deadline - time.monotonic())))
 
     def _write_snapshot(self, run_dir: Path, snapshot: dict[str, object]) -> None:
-        destination = run_dir / "snapshot.json"
+        self._write_private_json(run_dir, "snapshot.json", snapshot)
+
+    def _write_private_json(
+        self, run_dir: Path, filename: str, value: dict[str, object],
+    ) -> None:
+        destination = run_dir / filename
         self._reject_symlink(destination)
         temporary = run_dir / f".snapshot.{os.getpid()}.{uuid4().hex}.tmp"
         descriptor = self._open_private(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-                json.dump(snapshot, stream, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                json.dump(value, stream, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
                 stream.write("\n")
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -300,6 +338,26 @@ class StateStore:
             return None
         return value if isinstance(value, dict) else None
 
+    def _verify_project(self) -> None:
+        if _project_binding(self.cwd) != self._project:
+            raise LookupError("current project is unavailable")
+
+    def _bound_project(self, run_dir: Path, session_id: str) -> ProjectBinding | None:
+        marker_path = run_dir / "project.json"
+        self._reject_symlink(marker_path)
+        marker = self._read_json(marker_path)
+        if marker is None or marker.get("session_id") != session_id:
+            return None
+        project = marker.get("cwd")
+        if not isinstance(project, str) or not Path(project).is_absolute():
+            return None
+        device, inode = marker.get("device"), marker.get("inode")
+        if not isinstance(device, int) or isinstance(device, bool) or device < 0:
+            return None
+        if not isinstance(inode, int) or isinstance(inode, bool) or inode < 1:
+            return None
+        return project, device, inode
+
     def _event_log_stat(self, run_dir: Path) -> os.stat_result | None:
         events_path = run_dir / "events.jsonl"
         self._reject_symlink(events_path)
@@ -322,7 +380,7 @@ class StateStore:
     def _cached_is_current(
         self, snapshot: dict[str, object] | None, run_dir: Path, session_id: str
     ) -> bool:
-        if not _valid_snapshot(snapshot, session_id):
+        if snapshot is None or not _valid_snapshot(snapshot, session_id):
             return False
         marker_size = snapshot.get("_event_log_size")
         marker_mtime = snapshot.get("_event_log_mtime_ns")
@@ -346,7 +404,9 @@ class StateStore:
         except OSError:
             return False
 
-    def _recover(self, run_dir: Path, session_id: str) -> dict[str, object] | None:
+    def _recover(
+        self, run_dir: Path, session_id: str, bound_project: str | None = None,
+    ) -> dict[str, object] | None:
         events_path = run_dir / "events.jsonl"
         self._reject_symlink(events_path)
         try:
@@ -375,12 +435,13 @@ class StateStore:
                 durable_sequence = max(durable_sequence, sequence)
         if not valid_events:
             return None
-        cwd = ""
-        for event in valid_events:
-            payload = event.get("payload")
-            if event.get("event_type") == "session.started" and isinstance(payload, dict):
-                cwd = _canonical_cwd(payload.get("cwd"))
-                break
+        cwd = bound_project or ""
+        if bound_project is None:
+            for event in valid_events:
+                payload = event.get("payload")
+                if event.get("event_type") == "session.started" and isinstance(payload, dict):
+                    cwd = canonical_cwd(payload.get("cwd"))
+                    break
         snapshot: dict[str, object] = new_snapshot(
             session_id,
             cwd,
@@ -396,13 +457,17 @@ class StateStore:
         self._mark_event_log(snapshot, self._event_log_stat(run_dir), durable_sequence)
         return snapshot
 
-    def _load_unlocked(self, run_dir: Path, session_id: str) -> dict[str, object] | None:
+    def _load_unlocked(
+        self, run_dir: Path, session_id: str, bound_project: str | None,
+    ) -> dict[str, object] | None:
         snapshot_path = run_dir / "snapshot.json"
         self._reject_symlink(snapshot_path)
         snapshot = self._read_json(snapshot_path)
-        if self._cached_is_current(snapshot, run_dir, session_id):
+        if snapshot is not None and self._cached_is_current(snapshot, run_dir, session_id) and (
+            bound_project is None or snapshot.get("cwd") == bound_project
+        ):
             return snapshot
-        return self._recover(run_dir, session_id)
+        return self._recover(run_dir, session_id, bound_project)
 
     def append(
         self,
@@ -413,22 +478,52 @@ class StateStore:
         source: str = "explicit",
     ) -> dict[str, object]:
         """Validate, sequence, persist, and reduce a caller event."""
-        session_id = validate_identifier(session_id, name="session identifier")
-        node_id = validate_identifier(node_id, name="node identifier")
-        source = validate_identifier(source, name="event source")
+        session_id = validate_record_identifier(session_id, name="session identifier")
+        node_id = validate_record_identifier(node_id, name="node identifier")
+        validate_identifier(source, name="event source")
+        if source not in {"claude-hook", "codex-wrapper", "gate-wrapper"}:
+            source = "explicit"
         if payload is None:
             payload = {}
         if not isinstance(payload, dict):
             raise ValueError("event payload must be an object")
+        self._verify_project()
+        starts_session = event_type == "session.started"
+        if "cwd" in payload and canonical_cwd(payload["cwd"]) != self.cwd:
+            raise ValueError("event directory must match the current project")
         safe_payload = _safe_payload(event_type, payload)
-        run_dir = self._run_dir(session_id, create=True)
+        if starts_session:
+            if node_id != f"session:{session_id}":
+                raise ValueError("invalid session root node")
+            safe_payload["cwd"] = self.cwd
+        run_dir = self._run_dir(session_id, create=starts_session)
+        if not run_dir.exists():
+            raise LookupError("session is unavailable in the current project")
         lock_stream = self._lock(run_dir)
         try:
-            snapshot = self._load_unlocked(run_dir, session_id)
+            self._verify_project()
+            bound_project = self._bound_project(run_dir, session_id)
+            if bound_project is None:
+                if not starts_session or any(
+                    os.path.lexists(run_dir / name)
+                    for name in ("project.json", "events.jsonl", "snapshot.json")
+                ):
+                    raise LookupError("session is unavailable in the current project")
+                cwd, device, inode = self._project
+                self._write_private_json(
+                    run_dir, "project.json",
+                    {"cwd": cwd, "device": device, "inode": inode, "session_id": session_id},
+                )
+                bound_project = self._project
+            if bound_project != self._project:
+                raise LookupError("session is unavailable in the current project")
+            snapshot = self._load_unlocked(run_dir, session_id, self.cwd)
             timestamp = _utc_now()
-            if snapshot is None:
-                snapshot = new_snapshot(session_id, str(safe_payload.get("cwd", "")), timestamp)
             event_stat = self._event_log_stat(run_dir)
+            if snapshot is None:
+                if not starts_session or (event_stat is not None and event_stat.st_size > 0):
+                    raise LookupError("session is unavailable in the current project")
+                snapshot = new_snapshot(session_id, self.cwd, timestamp)
             marker_size = snapshot.get("_event_log_size")
             if isinstance(marker_size, int) and (
                 event_stat is None or event_stat.st_size < marker_size
@@ -471,22 +566,38 @@ class StateStore:
             lock_stream.close()
 
     def load(self, session_id: str) -> dict[str, object] | None:
+        return self._load(session_id, all_projects=False)
+
+    def _load(self, session_id: str, *, all_projects: bool) -> dict[str, object] | None:
         session_id = validate_identifier(session_id, name="session identifier")
+        if not all_projects:
+            self._verify_project()
         run_dir = self._run_dir(session_id, create=False)
         if not run_dir.exists():
             return None
         self._reject_symlink(run_dir)
+        project = self._bound_project(run_dir, session_id)
+        if all_projects:
+            return self._load_unlocked(run_dir, session_id, project[0] if project is not None else None)
+        if project != self._project:
+            return None
         snapshot_path = run_dir / "snapshot.json"
         self._reject_symlink(snapshot_path)
         cached = self._read_json(snapshot_path)
-        if self._cached_is_current(cached, run_dir, session_id):
-            return cached
+        if cached is not None and self._cached_is_current(cached, run_dir, session_id) and cached.get("cwd") == self.cwd:
+            self._verify_project()
+            if self._bound_project(run_dir, session_id) == self._project:
+                return cached
+            return None
         lock_stream = self._lock(run_dir)
         try:
+            self._verify_project()
+            if self._bound_project(run_dir, session_id) != self._project:
+                return None
             cached = self._read_json(snapshot_path)
-            if self._cached_is_current(cached, run_dir, session_id):
+            if cached is not None and self._cached_is_current(cached, run_dir, session_id) and cached.get("cwd") == self.cwd:
                 return cached
-            snapshot = self._recover(run_dir, session_id)
+            snapshot = self._recover(run_dir, session_id, self.cwd)
             if snapshot is not None and _valid_snapshot(snapshot, session_id):
                 self._write_snapshot(run_dir, snapshot)
                 return snapshot
@@ -495,9 +606,12 @@ class StateStore:
             fcntl.flock(lock_stream.fileno(), fcntl.LOCK_UN)
             lock_stream.close()
 
-    def _snapshots_unordered(self, cwd: Path | str | None = None) -> list[dict[str, object]]:
-        self._ensure_root()
-        wanted_cwd = _canonical_cwd(cwd) if cwd is not None else None
+    def _snapshots_unordered(self, *, all_projects: bool) -> list[dict[str, object]]:
+        if not all_projects:
+            self._verify_project()
+        self._reject_symlink_components(self.root)
+        if not self.root.exists():
+            return []
         snapshots: list[dict[str, object]] = []
         for candidate in self.root.iterdir():
             self._reject_symlink(candidate)
@@ -507,24 +621,22 @@ class StateStore:
                 session_id = validate_identifier(candidate.name, name="session identifier")
             except ValueError:
                 continue
-            snapshot = self.load(session_id)
+            snapshot = self._load(session_id, all_projects=all_projects)
             if snapshot is None:
-                continue
-            if wanted_cwd is not None and _canonical_cwd(snapshot.get("cwd")) != wanted_cwd:
                 continue
             snapshots.append(snapshot)
         return snapshots
 
-    def snapshots(self, cwd: Path | str | None = None) -> list[dict[str, object]]:
+    def snapshots(self, *, all_projects: bool = False) -> list[dict[str, object]]:
         """Return current session snapshots in stable running-first order."""
-        snapshots = self._snapshots_unordered(cwd)
+        snapshots = self._snapshots_unordered(all_projects=all_projects)
         snapshots.sort(key=lambda snapshot: str(snapshot.get("session_id", "")), reverse=True)
         snapshots.sort(key=lambda snapshot: str(snapshot.get("updated_at", "")), reverse=True)
         snapshots.sort(key=lambda snapshot: snapshot.get("status") != "running")
         return snapshots
 
-    def latest(self, cwd: Path | str | None = None) -> dict[str, object] | None:
-        snapshots = self.snapshots(cwd)
+    def latest(self) -> dict[str, object] | None:
+        snapshots = self.snapshots()
         return snapshots[0] if snapshots else None
 
     def _remove_run(self, candidate: Path) -> str:
@@ -538,8 +650,9 @@ class StateStore:
         return session_id
 
     def cleanup(self, max_age_days: float = 7) -> list[str]:
-        if max_age_days < 0:
-            raise ValueError("maximum age must not be negative")
+        if not math.isfinite(max_age_days) or max_age_days < 0:
+            raise ValueError("maximum age must be finite and nonnegative")
+        self._verify_project()
         self._ensure_root()
         cutoff = time.time() - max_age_days * 86400
         removed: list[str] = []
@@ -548,6 +661,8 @@ class StateStore:
             if not candidate.is_dir():
                 continue
             validate_identifier(candidate.name, name="session identifier")
+            if self._bound_project(candidate, candidate.name) != self._project:
+                continue
             event_log = candidate / "events.jsonl"
             snapshot_path = candidate / "snapshot.json"
             self._reject_symlink(event_log)
@@ -561,6 +676,9 @@ class StateStore:
                 continue
             lock_stream = self._lock(candidate)
             try:
+                self._verify_project()
+                if self._bound_project(candidate, candidate.name) != self._project:
+                    continue
                 timestamps = [
                     path.stat().st_mtime
                     for path in (event_log, snapshot_path)
@@ -568,7 +686,7 @@ class StateStore:
                 ]
                 if max(timestamps, default=candidate.stat().st_mtime) >= cutoff:
                     continue
-                snapshot = self._load_unlocked(candidate, candidate.name)
+                snapshot = self._load_unlocked(candidate, candidate.name, self.cwd)
                 if snapshot is not None and snapshot.get("status") == "running":
                     continue
                 removed.append(self._remove_run(candidate))
@@ -583,7 +701,9 @@ class StateStore:
         for candidate in sorted(self.root.iterdir(), key=lambda path: path.name):
             self._reject_symlink(candidate)
             if candidate.is_dir():
-                removed.append(self._remove_run(candidate))
+                validate_identifier(candidate.name, name="session identifier")
+                with self._lock(candidate):
+                    removed.append(self._remove_run(candidate))
             elif candidate.name.startswith(".snapshot."):
                 candidate.unlink()
         return removed

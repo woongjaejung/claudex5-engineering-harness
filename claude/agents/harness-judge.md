@@ -3,7 +3,7 @@ name: harness-judge
 description: Synthesizes independent reviews and deterministic evidence into a release decision for complex work.
 model: claude-fable-5
 effort: high
-tools: Read, Glob, Grep, Bash
+tools: Read, Glob, Grep
 permissionMode: plan
 ---
 

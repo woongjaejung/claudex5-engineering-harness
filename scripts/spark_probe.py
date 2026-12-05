@@ -7,10 +7,17 @@ import argparse
 import json
 import select
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from scripts.execution_env import native_codex_environment
 
 
 SPARK_MODEL = "gpt-5.3-codex-spark"
@@ -97,6 +104,7 @@ def probe_spark(codex_command: str = "codex", timeout_seconds: float = 8.0) -> P
             text=True,
             encoding="utf-8",
             bufsize=1,
+            env=native_codex_environment(),
         )
         deadline = time.monotonic() + timeout_seconds
         _send(

@@ -36,19 +36,20 @@ ROLE_METADATA: dict[str, dict[str, str]] = {
     "harness-code-reviewer": {"model": "claude-opus-5", "effort": "high"},
     "harness-judge": {"model": "claude-fable-5", "effort": "high"},
     "harness-judge-opus": {"model": "claude-opus-5", "effort": "high"},
-    "harness-sol-plan-review": {"model": "gpt-5.6-sol", "effort": "high"},
+    "harness-sol-plan-review": {"model": "gpt-5.6-sol", "effort": "max"},
     "harness-sol-research": {"model": "gpt-5.6-sol", "effort": "high"},
     "harness-sol-review": {"model": "gpt-5.6-sol", "effort": "high"},
     "harness-sol-adversarial-review": {"model": "gpt-5.6-sol", "effort": "high"},
     "harness-luna-implementation": {"model": "gpt-5.6-luna", "effort": "max"},
-    "harness-spark-ui-iteration": {"model": "gpt-5.3-codex-spark"},
+    "harness-spark-ui-iteration": {"model": "gpt-5.3-codex-spark", "effort": "medium"},
     # CLI wrapper aliases use underscores because they are convenient shell values.
     "harness_sol_plan_review": {"model": "gpt-5.6-sol", "effort": "high"},
     "harness_sol_research": {"model": "gpt-5.6-sol", "effort": "high"},
     "harness_sol_review": {"model": "gpt-5.6-sol", "effort": "high"},
     "harness_sol_adversarial_review": {"model": "gpt-5.6-sol", "effort": "high"},
+    "harness_luna_implementation": {"model": "gpt-5.6-luna", "effort": "max"},
     "harness_luna_alternative": {"model": "gpt-5.6-luna", "effort": "max"},
-    "harness_spark_ui_iteration": {"model": "gpt-5.3-codex-spark"},
+    "harness_spark_ui_iteration": {"model": "gpt-5.3-codex-spark", "effort": "high"},
 }
 
 _IDENTIFIER_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:@+-]{0,127}\Z")
@@ -70,6 +71,14 @@ def validate_identifier(value: object, *, name: str = "identifier") -> str:
     if ".." in value or "%2f" in lowered or "%5c" in lowered:
         raise ValueError(f"invalid {name}")
     return value
+
+
+def validate_record_identifier(value: object, *, name: str = "identifier") -> str:
+    """Reject common credential formats in new logical IDs while reading legacy IDs."""
+    identifier = validate_identifier(value, name=name)
+    if any(pattern.search(identifier) for pattern in _SECRET_PATTERNS):
+        raise ValueError(f"invalid {name}")
+    return identifier
 
 
 def sanitize_label(value: object, limit: int = 120) -> str:

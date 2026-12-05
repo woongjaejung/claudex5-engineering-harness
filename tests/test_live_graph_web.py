@@ -3,7 +3,9 @@ from __future__ import annotations
 from contextlib import contextmanager
 import io
 import json
+from pathlib import Path
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -11,7 +13,8 @@ import unittest.mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from scripts.live_graph.sessions import SessionSelection
+from scripts.live_graph.sessions import SessionSelection, SnapshotStore
+from scripts.live_graph.store import StateStore
 from scripts.live_graph.web import create_server
 
 
@@ -56,7 +59,7 @@ class MemoryStore:
         self.snapshot = snapshot
         self.snapshots_calls = 0
 
-    def snapshots(self) -> list[dict]:
+    def snapshots(self, *, all_projects: bool = False) -> list[dict]:
         self.snapshots_calls += 1
         return [] if self.snapshot is None else [self.snapshot]
 
@@ -66,7 +69,7 @@ class FlakyMemoryStore(MemoryStore):
         super().__init__(snapshot)
         self.failures: list[Exception] = []
 
-    def snapshots(self) -> list[dict]:
+    def snapshots(self, *, all_projects: bool = False) -> list[dict]:
         self.snapshots_calls += 1
         if self.failures:
             raise self.failures.pop(0)
@@ -74,8 +77,12 @@ class FlakyMemoryStore(MemoryStore):
 
 
 @contextmanager
-def running_server(store: MemoryStore, selection: SessionSelection | None = None, **options: object):
-    server = create_server(store, selection or SessionSelection.all(), host="127.0.0.1", port=0, **options)
+def running_server(
+    store: SnapshotStore, selection: SessionSelection | None = None, *, all_projects: bool = False, **options: float,
+):
+    server = create_server(
+        store, selection or SessionSelection.all(), host="127.0.0.1", port=0, all_projects=all_projects, **options,
+    )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -97,6 +104,41 @@ def read_sse_frame(response) -> str:
 
 
 class WebDashboardTests(unittest.TestCase):
+    def test_project_scope_cannot_be_widened_by_snapshot_or_stream_queries(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            alpha = base / "alpha"
+            beta = base / "beta"
+            alpha.mkdir()
+            beta.mkdir()
+            root = base / "state" / "runs"
+            local = StateStore(root, cwd=alpha)
+            foreign = StateStore(root, cwd=beta)
+            local.append("local", "session.started", "session:local", {})
+            foreign.append("foreign", "session.started", "session:foreign", {})
+
+            with running_server(local, SessionSelection.all()) as base_url:
+                with urlopen(base_url + "/api/snapshot?selection=all") as response:
+                    bundle = json.load(response)
+                self.assertEqual([item["session_id"] for item in bundle["catalog"]], ["local"])
+                self.assertEqual([item["cwd"] for item in bundle["projects"]], [str(alpha.resolve())])
+                for path in ("/api/snapshot?session=foreign", "/api/events?session=foreign"):
+                    with self.assertRaises(HTTPError) as denied:
+                        urlopen(base_url + path, timeout=2)
+                    self.assertEqual(denied.exception.code, 404)
+                    denied.exception.close()
+                with urlopen(base_url + "/api/events?selection=all", timeout=2) as response:
+                    stream = read_sse_frame(response)
+                    self.assertIn("session:local", stream)
+                    self.assertNotIn("foreign", stream)
+
+            with running_server(local, SessionSelection.all(), all_projects=True) as base_url:
+                with urlopen(base_url + "/api/snapshot?selection=all") as response:
+                    bundle = json.load(response)
+                self.assertEqual({item["session_id"] for item in bundle["catalog"]}, {"local", "foreign"})
+                with urlopen(base_url + "/api/snapshot?session=foreign") as response:
+                    self.assertEqual(json.load(response)["selection"]["session_id"], "foreign")
+
     def test_fixed_routes_serve_local_assets_with_security_headers(self) -> None:
         with running_server(MemoryStore()) as base_url:
             for path, expected_type in (
@@ -144,7 +186,7 @@ class WebDashboardTests(unittest.TestCase):
         second = dict(SAMPLE_SNAPSHOT, session_id="completed-two", status="failed", sequence=2)
         store = MemoryStore()
         store.snapshot = None
-        store.snapshots = lambda: [first, second]  # type: ignore[method-assign]
+        store.snapshots = lambda *, all_projects=False: [first, second]  # type: ignore[method-assign]
         with running_server(store) as base_url:
             with urlopen(base_url + "/api/snapshot?selection=all") as response:
                 all_sessions = json.loads(response.read().decode("utf-8"))
