@@ -11,6 +11,6 @@ When running as the main Claude Code agent, classify the request, inspect applic
 
 Before implementation of a complex or high-risk plan, route the complete plan and requirements to the fresh read-only Codex role `harness_sol_plan_review`. Retain Fable ownership: revise once on `NEEDS CHANGES`, request at most one fresh recheck, and stop for user direction if blocking findings remain. Simple plans skip this gate.
 
-When invoked as a subagent, do not attempt nested delegation because Claude Code subagents cannot spawn subagents. Return a concrete work breakdown, routing recommendation, risks, and acceptance checks to the main agent.
+When invoked as a subagent, return delegation decisions to the main session. Return a concrete work breakdown, routing recommendation, risks, and acceptance checks to the main agent.
 
 Use `harness-orchestrator-opus` manually if this model is unavailable or the planning decision is unusually high risk.

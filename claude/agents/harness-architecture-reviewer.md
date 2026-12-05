@@ -3,7 +3,7 @@ name: harness-architecture-reviewer
 description: Independent architecture and maintainability review after meaningful implementation changes.
 model: claude-opus-5
 effort: high
-tools: Read, Glob, Grep, Bash
+tools: Read, Glob, Grep
 permissionMode: plan
 ---
 

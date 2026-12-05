@@ -27,12 +27,14 @@ from scripts.live_graph.sessions import SessionSelection
 from scripts.live_graph.web import create_server
 
 root = Path(sys.argv[1]) / "private-state" / "runs"
-store = StateStore(root)
+project = Path(sys.argv[1]) / "project"
+project.mkdir()
+store = StateStore(root, cwd=project)
 store.append(
     "security-session",
     "session.started",
     "session:security-session",
-    {"cwd": str(Path(sys.argv[1]) / "project")},
+    {"cwd": str(project)},
 )
 store.append(
     "security-session",
@@ -48,7 +50,8 @@ for path in root.rglob("*"):
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
 persisted = b"\n".join(path.read_bytes() for path in root.rglob("*") if path.is_file())
 assert b"z" * 40 not in persisted
-assert b"[REDACTED]" in persisted
+events = [json.loads(line) for line in (root / "security-session/events.jsonl").read_text().splitlines()]
+assert len(events) == 2 and "label" not in events[-1]["payload"]
 try:
     create_server(store, SessionSelection.all(), host="0.0.0.0", port=0)
 except ValueError:

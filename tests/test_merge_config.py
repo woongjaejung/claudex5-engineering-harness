@@ -600,6 +600,26 @@ class TemplateTests(unittest.TestCase):
             self.assertEqual(actual[filename]["model"], model)
             self.assertEqual(actual[filename]["effort"], "high")
 
+    def test_claude_read_only_roles_expose_only_registered_tools(self):
+        directory = self.repository / "claude" / "agents"
+        read_tools = {"Read", "Glob", "Grep"}
+        for role in ("researcher", "architecture-reviewer", "code-reviewer", "judge", "judge-opus"):
+            with self.subTest(role=role):
+                config = self._frontmatter(directory / f"harness-{role}.md")
+                expected = read_tools | ({"WebFetch", "WebSearch"} if role == "researcher" else set())
+                self.assertEqual(set(config["tools"].split(", ")), expected)
+                self.assertEqual(config["permissionMode"], "plan")
+
+    def test_claude_implementers_get_fixed_native_tools_without_delegation(self):
+        directory = self.repository / "claude" / "agents"
+        for name in ("harness-implementer", "harness-implementer-opus"):
+            with self.subTest(name=name):
+                config = self._frontmatter(directory / f"{name}.md")
+                self.assertEqual(
+                    set(config.get("tools", "").split(", ")),
+                    {"Read", "Glob", "Grep", "Edit", "Write", "Bash"},
+                )
+
     def test_codex_roles_match_model_and_effort_matrix(self):
         expected = {
             "harness-sol-research.toml": ("gpt-5.6-sol", "high"),
@@ -618,10 +638,7 @@ class TemplateTests(unittest.TestCase):
         self.assertEqual(set(actual), set(expected))
         for filename, (model, effort) in expected.items():
             self.assertEqual(actual[filename]["model"], model)
-            if effort is None:
-                self.assertNotIn("model_reasoning_effort", actual[filename])
-            else:
-                self.assertEqual(actual[filename]["model_reasoning_effort"], effort)
+            self.assertEqual(actual[filename]["model_reasoning_effort"], effort)
             self.assertTrue(actual[filename]["developer_instructions"].strip())
 
         plan_review = actual["harness-sol-plan-review.toml"]["developer_instructions"]
@@ -750,7 +767,7 @@ class TemplateTests(unittest.TestCase):
             fake.chmod(0o755)
             package = {
                 "scripts": {
-                    "lint": f"printf 'lint\\n' >> {log}",
+                    "lint": f'test -z "${{SYNTHETIC_SERVICE_CREDENTIAL+x}}" && test "$RUSTUP_AUTO_INSTALL" = 0 && printf "lint\\n" >> {log}',
                     "test": f"printf 'test\\n' >> {log}",
                 }
             }
@@ -763,6 +780,7 @@ class TemplateTests(unittest.TestCase):
                     **os.environ,
                     "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
                     "HARNESS_LOG": str(harness_log),
+                    "SYNTHETIC_SERVICE_CREDENTIAL": "private-test-value",
                     "CLAUDEX5_SESSION_ID": "quality-session",
                 },
                 check=False,
@@ -777,6 +795,28 @@ class TemplateTests(unittest.TestCase):
             self.assertIn("--type node.finished", observed)
             self.assertIn("--state passed", observed)
 
+    def test_template_owns_one_fresh_session_and_closes_it(self):
+        # No manifest is itself a deterministic failure; it exercises the EXIT trap.
+        with tempfile.TemporaryDirectory() as temp:
+            project = Path(temp).resolve()
+            state = project / "state"
+            env = {**os.environ, "XDG_STATE_HOME": str(state),
+                   "PATH": f"{self.repository / 'bin'}:{os.environ['PATH']}"}
+            env.pop("CLAUDEX5_SESSION_ID", None)
+            gate = self.repository / "project-template/scripts/quality-gate.sh"
+            for _ in range(2):
+                result = subprocess.run(["bash", str(gate)], cwd=project, env=env,
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2, result.stderr)
+            logs = list(state.rglob("events.jsonl"))
+            self.assertEqual(len(logs), 2)
+            for log in logs:
+                events = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertEqual([e["event_type"] for e in events],
+                                 ["session.started", "node.started", "node.finished", "session.ended"])
+                self.assertEqual(events[-1]["payload"]["state"], "failed")
+                self.assertEqual(len({e["session_id"] for e in events}), 1)
+
     def test_quality_gate_falls_back_when_graph_telemetry_cannot_start(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -787,7 +827,7 @@ class TemplateTests(unittest.TestCase):
             fake.write_text("#!/usr/bin/env bash\nexit 70\n", encoding="utf-8")
             fake.chmod(0o755)
             (root / "package.json").write_text(
-                json.dumps({"scripts": {"lint": f"printf 'lint\\n' >> {log}"}}),
+                json.dumps({"scripts": {"lint": f'test -z "${{SYNTHETIC_SERVICE_CREDENTIAL+x}}" && test "$RUSTUP_AUTO_INSTALL" = 0 && printf "lint\\n" >> {log}'}}),
                 encoding="utf-8",
             )
             gate = self.repository / "project-template" / "scripts" / "quality-gate.sh"
@@ -795,7 +835,8 @@ class TemplateTests(unittest.TestCase):
             result = subprocess.run(
                 ["/bin/bash", str(gate)],
                 cwd=root,
-                env={**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"},
+                env={**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                     "SYNTHETIC_SERVICE_CREDENTIAL": "private-test-value"},
                 text=True,
                 capture_output=True,
                 check=False,

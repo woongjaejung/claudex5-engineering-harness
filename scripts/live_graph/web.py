@@ -26,7 +26,7 @@ ASSET_DIRECTORY = Path(__file__).with_name("assets")
 INVALID_SELECTION = b"Invalid selection.\n"
 MISSING_SELECTION = b"Selected session unavailable.\n"
 STATE_UNAVAILABLE = b"Dashboard state unavailable.\n"
-RECOVERABLE_STATE_READ_ERRORS = (OSError, TimeoutError, ValueError, TypeError, UnicodeError)
+RECOVERABLE_STATE_READ_ERRORS = (LookupError, OSError, TimeoutError, ValueError, TypeError, UnicodeError)
 
 
 def _is_loopback(host: str) -> bool:
@@ -63,9 +63,10 @@ def _selection_query(selection: SessionSelection) -> str:
     raise ValueError("invalid session selection")
 
 
-def make_handler(store: Any, selection: SessionSelection, stream_interval: float, keepalive_interval: float) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    store: Any, stream_interval: float, keepalive_interval: float, *, all_projects: bool,
+) -> type[BaseHTTPRequestHandler]:
     """Build fixed local routes around a store; handler input is never a file path."""
-    del selection
     assets: dict[str, tuple[str, bytes]] = {
         "/": ("text/html; charset=utf-8", (ASSET_DIRECTORY / "index.html").read_bytes()),
         "/app.mjs": ("text/javascript; charset=utf-8", (ASSET_DIRECTORY / "app.mjs").read_bytes()),
@@ -97,7 +98,7 @@ def make_handler(store: Any, selection: SessionSelection, stream_interval: float
             return host_header.lower() in {value.lower() for value in allowed}
 
         def _bundle(self, requested: SessionSelection) -> dict[str, object]:
-            return build_bundle(store, requested, completed_limit=None)
+            return build_bundle(store, requested, completed_limit=None, all_projects=all_projects)
 
         def _bundle_bytes(self, bundle: dict[str, object]) -> bytes:
             return json.dumps(bundle, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -234,6 +235,8 @@ def create_server(
     port: int = 8765,
     stream_interval: float = 1.0,
     keepalive_interval: float = 15.0,
+    *,
+    all_projects: bool = False,
 ) -> ThreadingHTTPServer:
     """Bind the dashboard to loopback only with bounded polling settings."""
     if not isinstance(host, str) or not _is_loopback(host):
@@ -242,12 +245,15 @@ def create_server(
         raise ValueError("dashboard port must be between 0 and 65535")
     if not isinstance(selection, SessionSelection):
         raise ValueError("dashboard selection must be immutable")
+    if all_projects and selection != SessionSelection.all():
+        raise ValueError("all-project dashboards require an aggregate initial selection")
     if not isinstance(stream_interval, (int, float)) or stream_interval <= 0:
         raise ValueError("stream interval must be positive")
     if not isinstance(keepalive_interval, (int, float)) or keepalive_interval <= 0:
         raise ValueError("keepalive interval must be positive")
     server_type = _IPv6DashboardServer if ":" in host else _DashboardServer
-    return server_type((host, port), make_handler(store, selection, float(stream_interval), float(keepalive_interval)))
+    handler = make_handler(store, float(stream_interval), float(keepalive_interval), all_projects=all_projects)
+    return server_type((host, port), handler)
 
 
 def serve_dashboard(
@@ -256,9 +262,11 @@ def serve_dashboard(
     host: str = "127.0.0.1",
     port: int = 8765,
     open_browser: bool = False,
+    *,
+    all_projects: bool = False,
 ) -> int:
     """Serve the dashboard until interrupted, returning a conventional status."""
-    server = create_server(store, selection, host, port)
+    server = create_server(store, selection, host, port, all_projects=all_projects)
     bound_host, bound_port = server.server_address[:2]
     display_host = f"[{bound_host}]" if ":" in str(bound_host) else bound_host
     url = f"http://{display_host}:{bound_port}/?{_selection_query(selection)}"

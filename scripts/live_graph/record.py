@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
+import re
 import sys
-from typing import Any, TextIO
+from typing import Any, TextIO, TypedDict
 
-from .model import ROLE_METADATA, sanitize_label, validate_identifier
-from .store import StateStore
+from .model import ROLE_METADATA, validate_identifier, validate_record_identifier
+from .store import StateStore, canonical_cwd
 
 
 _TASK_STATES = {
@@ -27,21 +29,35 @@ _TASK_STATES = {
 }
 
 
+class HookEvent(TypedDict):
+    event_type: str
+    node_id: str
+    payload: dict[str, object]
+    source: str
+
+
 def _safe_identifier(value: object, prefix: str = "") -> str | None:
     if not isinstance(value, str) or not value:
         return None
     candidate = value if not prefix or value.startswith(prefix) else f"{prefix}{value}"
     try:
-        return validate_identifier(candidate)
+        if not prefix:
+            return validate_record_identifier(candidate)
+        validate_identifier(candidate)
     except ValueError:
         return None
+    suffix = candidate.removeprefix(prefix)
+    if re.fullmatch(r"[0-9]{1,12}|[a-f0-9]{7,40}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}|toolu_[A-Za-z0-9]{10,64}", suffix, re.IGNORECASE):
+        return candidate
+    opaque = hashlib.sha256(suffix.encode()).hexdigest()[:32]
+    return f"{prefix}id-{opaque}"
 
 
 def _session(payload: dict[str, Any]) -> str | None:
     return _safe_identifier(payload.get("session_id"))
 
 
-def _event(event_type: str, node_id: str, payload: dict[str, object]) -> dict[str, object]:
+def _event(event_type: str, node_id: str, payload: dict[str, object]) -> HookEvent:
     return {"event_type": event_type, "node_id": node_id, "payload": payload, "source": "claude-hook"}
 
 
@@ -56,22 +72,6 @@ def _task_response(payload: dict[str, Any]) -> dict[str, Any]:
         return {}
     task = value.get("task")
     return task if isinstance(task, dict) else value
-
-
-def _task_metadata(subject: object, description: object) -> dict[str, object]:
-    result: dict[str, object] = {"kind": "task"}
-    if isinstance(subject, str) and subject:
-        result["label"] = sanitize_label(subject)
-    if isinstance(description, str) and description:
-        result["description"] = sanitize_label(description, limit=160)
-    return result
-
-
-def _first_string(*values: object) -> str | None:
-    for value in values:
-        if isinstance(value, str) and value:
-            return value
-    return None
 
 
 def _dependencies(value: object) -> list[str]:
@@ -95,18 +95,16 @@ def _agent_kind(role: str) -> str:
 
 
 def _agent_payload(role_value: object) -> dict[str, object]:
-    role = sanitize_label(role_value) if isinstance(role_value, str) else ""
-    result: dict[str, object] = {
-        "kind": _agent_kind(role),
-        "label": role or "Claude subagent",
-    }
-    if role:
+    role = role_value if isinstance(role_value, str) and role_value in ROLE_METADATA else ""
+    result: dict[str, object] = {"kind": _agent_kind(role)}
+    if role in ROLE_METADATA:
         result["role"] = role
+        result["label"] = role
         result.update(ROLE_METADATA.get(role, {}))
     return result
 
 
-def normalize_hook(payload: object) -> list[dict[str, object]]:
+def normalize_hook(payload: object) -> list[HookEvent]:
     """Return zero or one allowlisted lifecycle events from a Claude hook object."""
     if not isinstance(payload, dict):
         return []
@@ -118,13 +116,9 @@ def normalize_hook(payload: object) -> list[dict[str, object]]:
 
     if hook_name == "SessionStart":
         cwd = payload.get("cwd")
-        if not isinstance(cwd, str) or not cwd:
+        if not isinstance(cwd, str) or not Path(cwd).is_absolute():
             return []
-        result: dict[str, object] = {"cwd": str(Path(cwd).expanduser().resolve(strict=False))}
-        session_title = payload.get("session_title")
-        if isinstance(session_title, str) and session_title:
-            result["title"] = sanitize_label(session_title)
-        return [_event("session.started", session_node, result)]
+        return [_event("session.started", session_node, {"cwd": canonical_cwd(cwd)})]
 
     if hook_name in {"TaskCreated", "TaskCompleted"}:
         identifier = _safe_identifier(payload.get("task_id"), "task:")
@@ -134,7 +128,7 @@ def normalize_hook(payload: object) -> list[dict[str, object]]:
             _event(
                 "task.created",
                 identifier,
-                _task_metadata(payload.get("task_subject"), payload.get("task_description")),
+                {"kind": "task"},
             )
         ]
 
@@ -147,10 +141,8 @@ def normalize_hook(payload: object) -> list[dict[str, object]]:
             identifier = _safe_identifier(payload.get("tool_use_id"), "task:compat-")
         if identifier is None:
             return []
-        raw_label = tool_input.get("subject", tool_input.get("title"))
         result: dict[str, object] = {
             "kind": "task",
-            "label": sanitize_label(raw_label) if isinstance(raw_label, str) else "Task",
             "dependencies": _dependencies(
                 tool_input.get("blockedBy", tool_input.get("dependsOn", tool_input.get("dependencies", [])))
             ),
@@ -158,33 +150,17 @@ def normalize_hook(payload: object) -> list[dict[str, object]]:
         return [_event("task.created", identifier, result)]
 
     if hook_name == "PostToolUse" and payload.get("tool_name") == "TaskCreate":
-        tool_input = _task_input(payload)
         response = _task_response(payload)
         identifier = _safe_identifier(response.get("taskId"), "task:")
         if identifier is None:
             identifier = _safe_identifier(response.get("id"), "task:")
         if identifier is None:
             return []
-        result = _task_metadata(
-            _first_string(tool_input.get("subject"), tool_input.get("title"), response.get("subject"), response.get("title")),
-            _first_string(tool_input.get("description"), response.get("description")),
-        )
+        result: dict[str, object] = {"kind": "task"}
         compatibility_id = _safe_identifier(payload.get("tool_use_id"), "task:compat-")
         if compatibility_id is not None:
             result["supersedes"] = compatibility_id
         return [_event("task.created", identifier, result)]
-
-    if hook_name == "PostToolUse" and payload.get("tool_name") == "Agent":
-        tool_input = _task_input(payload)
-        tool_response = payload.get("tool_response")
-        response = tool_response if isinstance(tool_response, dict) else {}
-        identifier = _safe_identifier(response.get("agentId"), "agent:")
-        if identifier is None:
-            identifier = _safe_identifier(response.get("agent_id"), "agent:")
-        description = tool_input.get("description")
-        if identifier is None or not isinstance(description, str) or not description:
-            return []
-        return [_event("node.updated", identifier, {"description": sanitize_label(description, limit=160)})]
 
     if hook_name == "PostToolUse" and payload.get("tool_name") == "TaskUpdate":
         tool_input = _task_input(payload)
@@ -200,9 +176,6 @@ def normalize_hook(payload: object) -> list[dict[str, object]]:
         if state is None:
             return []
         result = {"kind": "task", "state": state}
-        title = tool_input.get("subject", response.get("subject"))
-        if isinstance(title, str) and title:
-            result["label"] = sanitize_label(title)
         return [_event("task.updated", identifier, result)]
 
     if hook_name == "SubagentStart":
@@ -221,7 +194,7 @@ def normalize_hook(payload: object) -> list[dict[str, object]]:
         return [_event("node.finished", identifier, result)]
 
     if hook_name == "Stop":
-        return [_event("checkpoint", session_node, {"label": "Claude checkpoint"})]
+        return [_event("checkpoint", session_node, {})]
 
     if hook_name == "SessionEnd":
         return [_event("session.ended", session_node, {"state": "passed"})]
@@ -236,6 +209,9 @@ def record_hook(payload: object, store: StateStore) -> list[dict[str, object]]:
     session_id = _session(payload)
     if session_id is None:
         return []
+    cwd = payload.get("cwd")
+    if not isinstance(cwd, str) or not Path(cwd).is_absolute() or canonical_cwd(cwd) != store.cwd:
+        return []
     recorded: list[dict[str, object]] = []
     try:
         normalized = normalize_hook(payload)
@@ -243,15 +219,15 @@ def record_hook(payload: object, store: StateStore) -> list[dict[str, object]]:
             recorded.append(
                 store.append(
                     session_id,
-                    str(item["event_type"]),
-                    str(item["node_id"]),
-                    item["payload"],  # type: ignore[arg-type]
-                    source="claude-hook",
+                    item["event_type"],
+                    item["node_id"],
+                    item["payload"],
+                    source=item["source"],
                 )
             )
         if normalized and payload.get("hook_event_name") == "SessionStart":
             store.cleanup(max_age_days=7)
-    except TimeoutError:
+    except (LookupError, TimeoutError):
         return []
     return recorded
 

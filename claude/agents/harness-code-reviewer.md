@@ -3,7 +3,7 @@ name: harness-code-reviewer
 description: Independent fresh-context code review of meaningful changes for correctness, security, and regressions.
 model: claude-opus-5
 effort: high
-tools: Read, Glob, Grep, Bash
+tools: Read, Glob, Grep
 permissionMode: plan
 ---
 

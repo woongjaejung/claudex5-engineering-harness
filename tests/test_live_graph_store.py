@@ -17,12 +17,12 @@ class StateStoreTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name) / "state" / "runs"
-        self.store = StateStore(self.root)
         self.project = Path(self.temporary.name) / "project"
         self.project.mkdir()
+        self.store = StateStore(self.root, cwd=self.project)
 
     def start(self, session_id: str = "session-1", cwd: Path | None = None) -> dict[str, object]:
-        return self.store.append(
+        return StateStore(self.root, cwd=cwd or self.project).append(
             session_id,
             "session.started",
             f"session:{session_id}",
@@ -45,7 +45,7 @@ class StateStoreTests(unittest.TestCase):
         self.assertEqual(second["sequence"], 2)
         self.assertEqual(self.root.stat().st_mode & 0o777, 0o700)
         self.assertEqual(run_dir.stat().st_mode & 0o777, 0o700)
-        for filename in ("events.jsonl", "snapshot.json", ".lock"):
+        for filename in ("events.jsonl", "snapshot.json", "project.json", ".lock"):
             self.assertEqual((run_dir / filename).stat().st_mode & 0o777, 0o600)
         events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text().splitlines()]
         self.assertEqual([event["sequence"] for event in events], [1, 2])
@@ -101,7 +101,7 @@ class StateStoreTests(unittest.TestCase):
         (run_dir / "snapshot.json").unlink()
         with (run_dir / ".lock").open("r+") as lock_stream:
             fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            blocked_store = StateStore(self.root, lock_timeout=0.02)
+            blocked_store = StateStore(self.root, lock_timeout=0.02, cwd=self.project)
             with self.assertRaises(TimeoutError):
                 blocked_store.load("session-1")
         self.assertFalse((run_dir / "snapshot.json").exists())
@@ -119,11 +119,11 @@ class StateStoreTests(unittest.TestCase):
 
         run_dir = self.root / "session-1"
         self.assertEqual(len((run_dir / "events.jsonl").read_text().splitlines()), 2)
-        recovered = StateStore(self.root).load("session-1")
+        recovered = StateStore(self.root, cwd=self.project).load("session-1")
         self.assertEqual(recovered["sequence"], 2)
         self.assertIn("task:durable", recovered["nodes"])
 
-        third = StateStore(self.root).append(
+        third = StateStore(self.root, cwd=self.project).append(
             "session-1", "checkpoint", "session:session-1", {"label": "after recovery"}
         )
         self.assertEqual(third["sequence"], 3)
@@ -165,7 +165,7 @@ class StateStoreTests(unittest.TestCase):
         snapshot_path.write_text(json.dumps(snapshot), encoding="utf-8")
         original = snapshot_path.read_bytes()
 
-        loaded = StateStore(self.root).load("legacy")
+        loaded = StateStore(self.root, cwd=self.project).load("legacy")
 
         self.assertEqual(loaded["session_id"], "legacy")
         self.assertEqual(snapshot_path.read_bytes(), original)
@@ -187,14 +187,14 @@ class StateStoreTests(unittest.TestCase):
         first_line = (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()[0]
         (run_dir / "events.jsonl").write_text(first_line + "\n", encoding="utf-8")
 
-        loaded = StateStore(self.root).load("session-1")
+        loaded = StateStore(self.root, cwd=self.project).load("session-1")
 
         self.assertEqual(loaded["sequence"], 2)
         self.assertIn("task:newer", loaded["nodes"])
         self.assertTrue(loaded["degraded"])
         self.assertEqual((run_dir / "snapshot.json").read_bytes(), snapshot_before)
         with self.assertRaisesRegex(ValueError, "truncated"):
-            StateStore(self.root).append(
+            StateStore(self.root, cwd=self.project).append(
                 "session-1", "checkpoint", "session:session-1", {"label": "must stop"}
             )
 
@@ -206,18 +206,18 @@ class StateStoreTests(unittest.TestCase):
             stream.flush()
             os.fsync(stream.fileno())
 
-        appended = StateStore(self.root).append(
+        appended = StateStore(self.root, cwd=self.project).append(
             "session-1", "checkpoint", "session:session-1", {"label": "after crash"}
         )
         self.assertEqual(appended["sequence"], 2)
-        self.assertTrue(StateStore(self.root).load("session-1")["degraded"])
+        self.assertTrue(StateStore(self.root, cwd=self.project).load("session-1")["degraded"])
         log_text = (run_dir / "events.jsonl").read_text(encoding="utf-8")
         self.assertIn('{"partial":\n{"event_id"', log_text)
 
         (run_dir / "snapshot.json").unlink()
-        recovered = StateStore(self.root).load("session-1")
+        recovered = StateStore(self.root, cwd=self.project).load("session-1")
         self.assertEqual(recovered["sequence"], 2)
-        self.assertEqual([item["label"] for item in recovered["checkpoints"]], ["after crash"])
+        self.assertEqual([item["label"] for item in recovered["checkpoints"]], ["checkpoint"])
         self.assertTrue(recovered["degraded"])
 
     def test_append_after_partial_utf8_final_line_remains_recoverable(self) -> None:
@@ -228,17 +228,17 @@ class StateStoreTests(unittest.TestCase):
             stream.flush()
             os.fsync(stream.fileno())
 
-        appended = StateStore(self.root).append(
+        appended = StateStore(self.root, cwd=self.project).append(
             "session-1", "checkpoint", "session:session-1", {"label": "after utf8 crash"}
         )
         self.assertEqual(appended["sequence"], 2)
-        self.assertTrue(StateStore(self.root).load("session-1")["degraded"])
+        self.assertTrue(StateStore(self.root, cwd=self.project).load("session-1")["degraded"])
 
         (run_dir / "snapshot.json").unlink()
-        recovered = StateStore(self.root).load("session-1")
+        recovered = StateStore(self.root, cwd=self.project).load("session-1")
         self.assertEqual(recovered["sequence"], 2)
         self.assertEqual(
-            [item["label"] for item in recovered["checkpoints"]], ["after utf8 crash"]
+            [item["label"] for item in recovered["checkpoints"]], ["checkpoint"]
         )
         self.assertTrue(recovered["degraded"])
 
@@ -251,14 +251,14 @@ class StateStoreTests(unittest.TestCase):
         snapshot_before = (run_dir / "snapshot.json").read_bytes()
         (run_dir / "events.jsonl").unlink()
 
-        loaded = StateStore(self.root).load("session-1")
+        loaded = StateStore(self.root, cwd=self.project).load("session-1")
 
         self.assertEqual(loaded["sequence"], 2)
         self.assertIn("task:newer", loaded["nodes"])
         self.assertTrue(loaded["degraded"])
         self.assertEqual((run_dir / "snapshot.json").read_bytes(), snapshot_before)
         with self.assertRaisesRegex(ValueError, "missing or truncated"):
-            StateStore(self.root).append(
+            StateStore(self.root, cwd=self.project).append(
                 "session-1", "checkpoint", "session:session-1", {"label": "must stop"}
             )
 
@@ -279,7 +279,7 @@ class StateStoreTests(unittest.TestCase):
         with (run_dir / "events.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(invalid) + "\n")
 
-        appended = StateStore(self.root).append(
+        appended = StateStore(self.root, cwd=self.project).append(
             "session-1", "checkpoint", "session:session-1", {"label": "valid next"}
         )
         self.assertEqual(appended["sequence"], 101)
@@ -287,11 +287,11 @@ class StateStoreTests(unittest.TestCase):
             [json.loads(line)["sequence"] for line in (run_dir / "events.jsonl").read_text().splitlines()],
             [1, 100, 101],
         )
-        recovered = StateStore(self.root).load("session-1")
+        recovered = StateStore(self.root, cwd=self.project).load("session-1")
         self.assertEqual(recovered["sequence"], 101)
         self.assertTrue(recovered["degraded"])
         with mock.patch.object(StateStore, "_recover", side_effect=AssertionError("unexpected replay")):
-            self.assertEqual(StateStore(self.root).load("session-1")["sequence"], 101)
+            self.assertEqual(StateStore(self.root, cwd=self.project).load("session-1")["sequence"], 101)
 
     def test_latest_selects_newest_matching_canonical_project(self) -> None:
         other = Path(self.temporary.name) / "other"
@@ -303,8 +303,9 @@ class StateStoreTests(unittest.TestCase):
         self.start("newer", self.project / ".." / "project")
 
         self.assertEqual(self.store.latest()["session_id"], "newer")
-        self.assertEqual(self.store.latest(self.project)["session_id"], "newer")
-        self.assertIsNone(self.store.latest(Path(self.temporary.name) / "missing"))
+        latest_other = StateStore(self.root, cwd=other).latest()
+        assert latest_other is not None
+        self.assertEqual(latest_other["session_id"], "other")
 
     def test_snapshots_are_deterministic_and_path_filtered(self) -> None:
         other = Path(self.temporary.name) / "other"
@@ -313,7 +314,7 @@ class StateStoreTests(unittest.TestCase):
         self.store.append("terminal-old", "session.ended", "session:terminal-old", {"state": "passed"})
         self.start("running-old", self.project)
         self.start("terminal-new", other)
-        self.store.append("terminal-new", "session.ended", "session:terminal-new", {"state": "passed"})
+        StateStore(self.root, cwd=other).append("terminal-new", "session.ended", "session:terminal-new", {"state": "passed"})
         self.start("running-new", self.project / ".")
 
         timestamps = {
@@ -330,11 +331,11 @@ class StateStoreTests(unittest.TestCase):
         (self.root / "not a session").mkdir()
 
         self.assertEqual(
-            [snapshot["session_id"] for snapshot in self.store.snapshots()],
+            [snapshot["session_id"] for snapshot in self.store.snapshots(all_projects=True)],
             ["running-new", "running-old", "terminal-new", "terminal-old"],
         )
         self.assertEqual(
-            [snapshot["session_id"] for snapshot in self.store.snapshots(self.project / ".." / "project")],
+            [snapshot["session_id"] for snapshot in StateStore(self.root, cwd=self.project / ".." / "project").snapshots()],
             ["running-new", "running-old", "terminal-old"],
         )
         self.assertEqual(self.store.latest()["session_id"], "running-new")
@@ -401,7 +402,7 @@ class StateStoreTests(unittest.TestCase):
 
         with (run_dir / ".lock").open("r+") as lock_stream:
             fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            blocked_store = StateStore(self.root, lock_timeout=0.02)
+            blocked_store = StateStore(self.root, lock_timeout=0.02, cwd=self.project)
             with self.assertRaises(TimeoutError):
                 blocked_store.cleanup(max_age_days=7)
         self.assertTrue(run_dir.exists())
@@ -437,26 +438,29 @@ class StateStoreTests(unittest.TestCase):
         before = (run_dir / "events.jsonl").read_bytes()
         with (run_dir / ".lock").open("r+") as lock_stream:
             fcntl.flock(lock_stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            blocked_store = StateStore(self.root, lock_timeout=0.02)
+            blocked_store = StateStore(self.root, lock_timeout=0.02, cwd=self.project)
             with self.assertRaises(TimeoutError):
                 blocked_store.append("session-1", "checkpoint", "session:session-1", {})
         self.assertEqual((run_dir / "events.jsonl").read_bytes(), before)
 
-    def test_descriptions_are_bounded_and_secrets_are_redacted(self) -> None:
+    def test_descriptions_are_excluded_from_new_state(self) -> None:
+        self.start()
         long_description = "x" * 200
         event = self.store.append(
             "session-1", "task.created", "task:description",
             {"label": "Description", "description": long_description},
         )
-        redacted = self.store.append(
+        update = self.store.append(
             "session-1", "node.updated", "task:description",
             {"description": "Bearer " + "abcdefghijklmnopqrstuvwxyz012345"},
         )
 
-        self.assertEqual(event["payload"]["description"], "x" * 160)
-        self.assertEqual(redacted["payload"]["description"], "[REDACTED]")
+        for record in (event, update):
+            payload = record["payload"]
+            assert isinstance(payload, dict)
+            self.assertNotIn("description", payload)
         persisted = (self.root / "session-1" / "events.jsonl").read_text(encoding="utf-8")
-        self.assertIn('"description":"[REDACTED]"', persisted)
+        self.assertNotIn("description", persisted.replace("task:description", "task:example"))
 
     def test_non_string_text_fields_are_rejected_before_persistence(self) -> None:
         self.start()
@@ -478,6 +482,7 @@ class StateStoreTests(unittest.TestCase):
         self.assertNotIn("nested", private_state)
 
     def test_drops_unknown_and_nested_fields_while_preserving_task_structure(self) -> None:
+        self.start()
         forbidden_values = (
             "prompt-secret",
             "code-secret",
@@ -516,15 +521,14 @@ class StateStoreTests(unittest.TestCase):
             event["payload"],
             {
                 "kind": "task",
-                "label": "Build image",
-                "description": "Safe description",
                 "parent_id": "session:session-1",
                 "parent_edge_kind": "contains",
                 "dependencies": ["task:plan"],
             },
         )
         snapshot = self.store.load("session-1")
-        self.assertEqual(snapshot["nodes"]["task:build"]["description"], "Safe description")
+        self.assertNotIn("description", snapshot["nodes"]["task:build"])
+        self.assertEqual(snapshot["nodes"]["task:build"]["label"], "task:build")
         self.assertIn("task:build|depends_on|task:plan", snapshot["edges"])
         persisted = b"\n".join(path.read_bytes() for path in self.root.rglob("*") if path.is_file())
         for value in forbidden_values:

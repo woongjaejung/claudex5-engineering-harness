@@ -12,12 +12,12 @@ from scripts.live_graph.store import StateStore
 
 
 class HookNormalizationTests(unittest.TestCase):
-    def test_official_task_hooks_preserve_safe_metadata_without_completing(self) -> None:
+    def test_official_task_hooks_preserve_only_lifecycle_structure(self) -> None:
         created = normalize_hook(
             {
                 "hook_event_name": "TaskCreated",
                 "session_id": "session-1",
-                "task_id": "task-001",
+                "task_id": "1",
                 "task_subject": "Implement user authentication",
                 "task_description": "Add login and signup endpoints",
                 "teammate_name": "implementer",
@@ -28,7 +28,7 @@ class HookNormalizationTests(unittest.TestCase):
             {
                 "hook_event_name": "TaskCompleted",
                 "session_id": "session-1",
-                "task_id": "task-001",
+                "task_id": "1",
                 "task_subject": "Implement user authentication",
                 "task_description": "Add login and signup endpoints",
                 "team_name": "deprecated-team",
@@ -38,16 +38,16 @@ class HookNormalizationTests(unittest.TestCase):
 
         for event in (created, completed):
             self.assertEqual(event["event_type"], "task.created")
-            self.assertEqual(event["node_id"], "task:task-001")
-            self.assertEqual(event["payload"]["label"], "Implement user authentication")
-            self.assertEqual(event["payload"]["description"], "Add login and signup endpoints")
+            self.assertEqual(event["node_id"], "task:1")
+            self.assertNotIn("label", event["payload"])
+            self.assertNotIn("description", event["payload"])
             self.assertNotIn("state", event["payload"])
             encoded = json.dumps(event)
             self.assertNotIn("teammate_name", encoded)
             self.assertNotIn("team_name", encoded)
             self.assertNotIn("transcript", encoded)
 
-    def test_session_start_includes_non_empty_session_title_only(self) -> None:
+    def test_session_start_keeps_cwd_and_omits_session_title(self) -> None:
         event = normalize_hook(
             {
                 "hook_event_name": "SessionStart",
@@ -58,7 +58,7 @@ class HookNormalizationTests(unittest.TestCase):
             }
         )[0]
 
-        self.assertEqual(event["payload"]["title"], "Build Dashboard")
+        self.assertNotIn("title", event["payload"])
         self.assertNotIn("transcript", json.dumps(event))
 
     def test_normalizes_supported_lifecycle_without_private_fields(self) -> None:
@@ -73,42 +73,42 @@ class HookNormalizationTests(unittest.TestCase):
                     "hook_event_name": "PreToolUse",
                     "session_id": "session-1",
                     "tool_name": "TaskCreate",
-                    "tool_use_id": "toolu-1",
+                    "tool_use_id": "toolu_cd0012345678",
                     "tool_input": {"subject": "Implement parser", "blockedBy": ["7"]},
                 },
                 "task.created",
-                "task:compat-toolu-1",
+                "task:compat-toolu_cd0012345678",
             ),
             (
                 {
                     "hook_event_name": "PostToolUse",
                     "session_id": "session-1",
                     "tool_name": "TaskUpdate",
-                    "tool_input": {"taskId": "toolu-1", "status": "completed"},
-                    "tool_response": {"task": {"id": "toolu-1", "status": "completed"}},
+                    "tool_input": {"taskId": "toolu_cd0012345678", "status": "completed"},
+                    "tool_response": {"task": {"id": "toolu_cd0012345678", "status": "completed"}},
                 },
                 "task.updated",
-                "task:toolu-1",
+                "task:toolu_cd0012345678",
             ),
             (
                 {
                     "hook_event_name": "SubagentStart",
                     "session_id": "session-1",
-                    "agent_id": "agent-1",
+                    "agent_id": "ab1234501",
                     "agent_type": "harness-researcher",
                 },
                 "node.started",
-                "agent:agent-1",
+                "agent:ab1234501",
             ),
             (
                 {
                     "hook_event_name": "SubagentStop",
                     "session_id": "session-1",
-                    "agent_id": "agent-1",
+                    "agent_id": "ab1234501",
                     "agent_type": "harness-researcher",
                 },
                 "node.finished",
-                "agent:agent-1",
+                "agent:ab1234501",
             ),
             (
                 {"hook_event_name": "Stop", "session_id": "session-1"},
@@ -138,7 +138,7 @@ class HookNormalizationTests(unittest.TestCase):
                 "hook_event_name": "PreToolUse",
                 "session_id": "session-1",
                 "tool_name": "TaskCreate",
-                "tool_use_id": "toolu-1",
+                "tool_use_id": "toolu_cd0012345678",
                 "tool_input": {
                     "subject": "  Build\nparser  ",
                     "blockedBy": ["7", "task:8", "../unsafe"],
@@ -146,7 +146,7 @@ class HookNormalizationTests(unittest.TestCase):
                 },
             }
         )[0]
-        self.assertEqual(task["payload"]["label"], "Build parser")
+        self.assertNotIn("label", task["payload"])
         self.assertEqual(task["payload"]["dependencies"], ["task:7", "task:8"])
         self.assertNotIn("description", task["payload"])
 
@@ -156,13 +156,13 @@ class HookNormalizationTests(unittest.TestCase):
                 "hook_event_name": "PreToolUse",
                 "session_id": "session-1",
                 "tool_name": "TaskCreate",
-                "tool_use_id": "tool-use-1",
-                "tool_input": {"taskId": "stable-001", "id": "stable-002", "subject": "Stable task"},
+                "tool_use_id": "toolu_Ab9876543210",
+                "tool_input": {"taskId": "101", "id": "102", "subject": "Stable task"},
             }
         )[0]
 
-        self.assertEqual(event["node_id"], "task:stable-001")
-        self.assertNotIn("tool-use-1", json.dumps(event))
+        self.assertEqual(event["node_id"], "task:101")
+        self.assertNotIn("toolu_Ab9876543210", json.dumps(event))
 
     def test_post_task_create_explicitly_supersedes_compatibility_node(self) -> None:
         event = normalize_hook(
@@ -170,7 +170,7 @@ class HookNormalizationTests(unittest.TestCase):
                 "hook_event_name": "PostToolUse",
                 "session_id": "session-1",
                 "tool_name": "TaskCreate",
-                "tool_use_id": "tool-use-1",
+                "tool_use_id": "toolu_Ab9876543210",
                 "tool_input": {
                     "subject": "Create safe task",
                     "description": "Input description",
@@ -178,7 +178,7 @@ class HookNormalizationTests(unittest.TestCase):
                 },
                 "tool_response": {
                     "task": {
-                        "taskId": "stable-001",
+                        "taskId": "101",
                         "description": "Response description",
                         "telemetry": {"secret": "telemetry-secret-value"},
                     },
@@ -188,14 +188,12 @@ class HookNormalizationTests(unittest.TestCase):
         )[0]
 
         self.assertEqual(event["event_type"], "task.created")
-        self.assertEqual(event["node_id"], "task:stable-001")
+        self.assertEqual(event["node_id"], "task:101")
         self.assertEqual(
             event["payload"],
             {
                 "kind": "task",
-                "label": "Create safe task",
-                "description": "Input description",
-                "supersedes": "task:compat-tool-use-1",
+                "supersedes": "task:compat-toolu_Ab9876543210",
             },
         )
         encoded = json.dumps(event)
@@ -203,7 +201,7 @@ class HookNormalizationTests(unittest.TestCase):
         self.assertNotIn("telemetry-secret-value", encoded)
         self.assertNotIn("tool-output-secret-value", encoded)
 
-    def test_agent_description_requires_explicit_structured_agent_id(self) -> None:
+    def test_agent_descriptions_are_ignored_and_known_roles_are_retained(self) -> None:
         event = normalize_hook(
             {
                 "hook_event_name": "PostToolUse",
@@ -214,24 +212,14 @@ class HookNormalizationTests(unittest.TestCase):
                     "prompt": "prompt-secret-value",
                 },
                 "tool_response": {
-                    "agentId": "agent-001",
+                    "agentId": "ab1234500",
                     "outputFile": "/private/output-secret.json",
                     "telemetry": {"secret": "telemetry-secret-value"},
                 },
             }
         )
 
-        self.assertEqual(
-            event,
-            [
-                {
-                    "event_type": "node.updated",
-                    "node_id": "agent:agent-001",
-                    "payload": {"description": "A" * 160},
-                    "source": "claude-hook",
-                }
-            ],
-        )
+        self.assertEqual(event, [])
         self.assertNotIn("prompt-secret-value", json.dumps(event))
         self.assertNotIn("output-secret.json", json.dumps(event))
         self.assertNotIn("telemetry-secret-value", json.dumps(event))
@@ -252,7 +240,7 @@ class HookNormalizationTests(unittest.TestCase):
             {
                 "hook_event_name": "SubagentStart",
                 "session_id": "session-1",
-                "agent_id": "agent-1",
+                "agent_id": "ab1234501",
                 "agent_type": "harness-architecture-reviewer",
             }
         )[0]
@@ -271,7 +259,7 @@ class HookNormalizationTests(unittest.TestCase):
             {
                 "hook_event_name": "SubagentStart",
                 "session_id": "session-1",
-                "agent_id": "agent-2",
+                "agent_id": "ab1234502",
                 "agent_type": "harness-code-reviewer",
             }
         )[0]
@@ -316,14 +304,14 @@ class HookNormalizationTests(unittest.TestCase):
             {
                 "hook_event_name": "SubagentStart",
                 "session_id": "session-1",
-                "agent_id": "agent-1",
+                "agent_id": "ab1234501",
                 "agent_type": {"private": "nested-secret"},
             }
         )[0]
 
         encoded = json.dumps([task, agent])
-        self.assertEqual(task["payload"]["label"], "Task")
-        self.assertEqual(agent["payload"]["label"], "Claude subagent")
+        self.assertNotIn("label", task["payload"])
+        self.assertNotIn("label", agent["payload"])
         self.assertNotIn("nested-secret", encoded)
 
 
@@ -334,10 +322,10 @@ class HookPersistenceTests(unittest.TestCase):
         self.base = Path(self.temporary.name)
         self.project = self.base / "project"
         self.project.mkdir()
-        self.store = StateStore(self.base / "state" / "runs")
+        self.store = StateStore(self.base / "state" / "runs", cwd=self.project)
 
     def record(self, **payload: object) -> list[dict[str, object]]:
-        return record_hook(payload, self.store)
+        return record_hook({"cwd": str(self.project), **payload}, self.store)
 
     def test_records_full_safe_lifecycle_and_stop_is_only_checkpoint(self) -> None:
         self.record(hook_event_name="SessionStart", session_id="session-1", cwd=str(self.project))
@@ -345,39 +333,39 @@ class HookPersistenceTests(unittest.TestCase):
             hook_event_name="PreToolUse",
             session_id="session-1",
             tool_name="TaskCreate",
-            tool_use_id="task-tool-1",
+            tool_use_id="toolu_Ab0123456789",
             tool_input={"subject": "Implement feature", "blockedBy": []},
         )
         self.record(
             hook_event_name="SubagentStart",
             session_id="session-1",
-            agent_id="agent-1",
+            agent_id="ab1234501",
             agent_type="harness-implementer",
         )
         self.record(hook_event_name="Stop", session_id="session-1")
         snapshot = self.store.load("session-1")
         self.assertEqual(snapshot["status"], "running")
-        self.assertEqual(snapshot["nodes"]["agent:agent-1"]["state"], "running")
+        self.assertEqual(snapshot["nodes"]["agent:ab1234501"]["state"], "running")
         self.assertEqual(snapshot["cwd"], str(self.project.resolve()))
 
         self.record(
             hook_event_name="SubagentStop",
             session_id="session-1",
-            agent_id="agent-1",
+            agent_id="ab1234501",
             agent_type="harness-implementer",
         )
         self.record(
             hook_event_name="PostToolUse",
             session_id="session-1",
             tool_name="TaskUpdate",
-            tool_input={"taskId": "task-tool-1", "status": "completed"},
-            tool_response={"task": {"id": "task-tool-1", "status": "completed"}},
+            tool_input={"taskId": "toolu_Ab0123456789", "status": "completed"},
+            tool_response={"task": {"id": "toolu_Ab0123456789", "status": "completed"}},
         )
         self.record(hook_event_name="SessionEnd", session_id="session-1", reason="clear")
         snapshot = self.store.load("session-1")
         self.assertEqual(snapshot["status"], "passed")
-        self.assertEqual(snapshot["nodes"]["agent:agent-1"]["state"], "passed")
-        self.assertEqual(snapshot["nodes"]["task:task-tool-1"]["state"], "passed")
+        self.assertEqual(snapshot["nodes"]["agent:ab1234501"]["state"], "passed")
+        self.assertEqual(snapshot["nodes"]["task:toolu_Ab0123456789"]["state"], "passed")
 
     def test_private_hook_fields_never_reach_state_files(self) -> None:
         secret_values = (
@@ -412,9 +400,9 @@ class HookPersistenceTests(unittest.TestCase):
         for secret in secret_values:
             with self.subTest(secret=secret):
                 self.assertNotIn(secret.encode(), persisted)
-        self.assertIn(b"[REDACTED]", persisted)
+        self.assertNotIn(b"[REDACTED]", persisted)
 
-    def test_persists_stable_tasks_agent_description_and_no_private_hook_values(self) -> None:
+    def test_persists_stable_tasks_and_excludes_freeform_hook_values(self) -> None:
         private_values = (
             "prompt-secret-value",
             "command-secret-value",
@@ -434,7 +422,7 @@ class HookPersistenceTests(unittest.TestCase):
             hook_event_name="PreToolUse",
             session_id="session-1",
             tool_name="TaskCreate",
-            tool_use_id="tool-use-1",
+            tool_use_id="toolu_Ab9876543210",
             tool_input={
                 "subject": "Legacy stable task",
                 "command": private_values[1],
@@ -446,14 +434,14 @@ class HookPersistenceTests(unittest.TestCase):
             hook_event_name="PostToolUse",
             session_id="session-1",
             tool_name="TaskCreate",
-            tool_use_id="tool-use-1",
+            tool_use_id="toolu_Ab9876543210",
             tool_input={
                 "subject": "Legacy stable task",
                 "description": "Safe stable description",
                 "prompt": private_values[0],
             },
             tool_response={
-                "task": {"id": "stable-task-1"},
+                "task": {"id": "201"},
                 "output": private_values[2],
             },
             last_assistant_message=private_values[3],
@@ -467,16 +455,16 @@ class HookPersistenceTests(unittest.TestCase):
             for node_id, node in snapshot["nodes"].items()
             if node["kind"] == "task" and not node.get("superseded_by")
         ]
-        self.assertEqual(visible_task_ids, ["task:stable-task-1"])
+        self.assertEqual(visible_task_ids, ["task:201"])
         self.assertEqual(
-            snapshot["nodes"]["task:compat-tool-use-1"]["superseded_by"], "task:stable-task-1"
+            snapshot["nodes"]["task:compat-toolu_Ab9876543210"]["superseded_by"], "task:201"
         )
-        self.assertEqual(snapshot["nodes"]["task:stable-task-1"]["description"], "Safe stable description")
+        self.assertNotIn("description", snapshot["nodes"]["task:201"])
 
         self.record(
             hook_event_name="TaskCreated",
             session_id="session-1",
-            task_id="task-001",
+            task_id="1",
             task_subject="Official task",
             task_description="Safe official description",
             transcript_path=private_values[5],
@@ -484,7 +472,7 @@ class HookPersistenceTests(unittest.TestCase):
         self.record(
             hook_event_name="SubagentStart",
             session_id="session-1",
-            agent_id="agent-001",
+            agent_id="ab1234500",
             agent_type="harness-implementer",
         )
         self.record(
@@ -492,13 +480,13 @@ class HookPersistenceTests(unittest.TestCase):
             session_id="session-1",
             tool_name="Agent",
             tool_input={"description": "Safe agent description", "prompt": private_values[0]},
-            tool_response={"agentId": "agent-001", "outputFile": private_values[4]},
+            tool_response={"agentId": "ab1234500", "outputFile": private_values[4]},
             transcript_path=private_values[5],
         )
         self.record(
             hook_event_name="TaskCompleted",
             session_id="session-1",
-            task_id="task-001",
+            task_id="1",
             task_subject="Official task",
             task_description="Safe official description",
             transcript_path=private_values[5],
@@ -506,22 +494,22 @@ class HookPersistenceTests(unittest.TestCase):
         snapshot = self.store.load("session-1")
         self.assertIsNotNone(snapshot)
         assert snapshot is not None
-        self.assertEqual(snapshot["nodes"]["task:task-001"]["state"], "waiting")
-        self.assertNotIn("finished_at", snapshot["nodes"]["task:task-001"])
-        self.assertEqual(snapshot["nodes"]["agent:agent-001"]["description"], "Safe agent description")
+        self.assertEqual(snapshot["nodes"]["task:1"]["state"], "waiting")
+        self.assertNotIn("finished_at", snapshot["nodes"]["task:1"])
+        self.assertNotIn("description", snapshot["nodes"]["agent:ab1234500"])
 
         self.record(
             hook_event_name="PostToolUse",
             session_id="session-1",
             tool_name="TaskUpdate",
-            tool_input={"taskId": "task-001", "status": "completed"},
-            tool_response={"task": {"id": "task-001", "status": "completed"}},
+            tool_input={"taskId": "1", "status": "completed"},
+            tool_response={"task": {"id": "1", "status": "completed"}},
             transcript_path=private_values[5],
         )
         self.record(
             hook_event_name="SubagentStop",
             session_id="session-1",
-            agent_id="agent-001",
+            agent_id="ab1234500",
             agent_type="harness-implementer",
         )
         self.record(hook_event_name="SessionEnd", session_id="session-1", transcript_path=private_values[5])
@@ -529,8 +517,8 @@ class HookPersistenceTests(unittest.TestCase):
         snapshot = self.store.load("session-1")
         self.assertIsNotNone(snapshot)
         assert snapshot is not None
-        self.assertEqual(snapshot["title"], "Dashboard session")
-        task = snapshot["nodes"]["task:task-001"]
+        self.assertNotIn("title", snapshot)
+        task = snapshot["nodes"]["task:1"]
         self.assertEqual(task["state"], "passed")
         self.assertIn("finished_at", task)
 
@@ -541,11 +529,13 @@ class HookPersistenceTests(unittest.TestCase):
 
     def test_store_timeout_is_non_blocking(self) -> None:
         class UnavailableStore:
+            cwd = str(self.project.resolve())
+
             def append(self, *args: object, **kwargs: object) -> dict[str, object]:
                 raise TimeoutError
 
         events = record_hook(
-            {"hook_event_name": "Stop", "session_id": "session-1"},
+            {"hook_event_name": "Stop", "session_id": "session-1", "cwd": str(self.project)},
             UnavailableStore(),  # type: ignore[arg-type]
         )
         self.assertEqual(events, [])

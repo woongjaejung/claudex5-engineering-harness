@@ -319,7 +319,7 @@ class SnapshotReductionTests(unittest.TestCase):
             "harness-code-reviewer": ("claude-opus-5", "high"),
             "harness-judge": ("claude-fable-5", "high"),
             "harness-judge-opus": ("claude-opus-5", "high"),
-            "harness-sol-plan-review": ("gpt-5.6-sol", "high"),
+            "harness-sol-plan-review": ("gpt-5.6-sol", "max"),
             "harness-sol-research": ("gpt-5.6-sol", "high"),
             "harness-sol-review": ("gpt-5.6-sol", "high"),
             "harness-sol-adversarial-review": ("gpt-5.6-sol", "high"),
@@ -331,7 +331,7 @@ class SnapshotReductionTests(unittest.TestCase):
         )
         self.assertEqual(
             ROLE_METADATA["harness-spark-ui-iteration"],
-            {"model": "gpt-5.3-codex-spark"},
+            {"model": "gpt-5.3-codex-spark", "effort": "medium"},
         )
 
 

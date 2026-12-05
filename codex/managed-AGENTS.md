@@ -8,4 +8,6 @@ Apply this policy automatically to ordinary user requests.
 - Keep the primary agent responsible for integration, conflict resolution, actual repository inspection, and final verification. Treat agent output as unverified until checked against files and command results.
 - Do not run overlapping writers in the same files. Preserve user changes and secrets.
 - Run applicable build, lint, typecheck, and test commands before claiming completion. State what was not run and why.
+Route required Sol reviews through `claudex5 codex-run`. An unavailable or denied controlled launch leaves the required review pending. Stop before implementation or release and report the policy reason. Never retry it through a direct CLI or plugin to satisfy that gate.
+
 - Fresh contexts are preferred for independent reviews. A review agent must not fix the code it reviews.

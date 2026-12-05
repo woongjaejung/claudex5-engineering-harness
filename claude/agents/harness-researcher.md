@@ -3,7 +3,7 @@ name: harness-researcher
 description: Read-only repository exploration and evidence gathering. Use before implementation when code paths, dependencies, or constraints are unclear.
 model: claude-sonnet-5
 effort: high
-tools: Read, Glob, Grep, Bash, WebFetch, WebSearch
+tools: Read, Glob, Grep, WebFetch, WebSearch
 permissionMode: plan
 ---
 
